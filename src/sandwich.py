@@ -8,11 +8,37 @@ import contextlib
 import io
 import shlex
 import sys
+import threading
 from typing import Optional, Union
 
+from core import (
+    RHYTHMS,
+    detect_key,
+    generate_voicing,
+    harmonize,
+    identify_chord,
+    key_prefers_sharps,
+    name_pitch,
+    name_pitch_set,
+    name_pitch_with_octave,
+    name_voicing,
+    negative_transform,
+    negative_transform_midi,
+    optimize_voice_leading,
+    parse_key_string,
+    parse_pitch_class,
+    parse_vamp,
+    suggest_modulation,
+)
+from generator import generate_song
 import melody_parser
 import section_grid
 import tritone_subs
+
+ALLOWED_SUBCOMMANDS = ("parse", "grid", "subs", "key", "harmonize", "generate", "negative", "modulate")
+MAX_COMMAND_LENGTH = 2000
+MAX_COMMAND_TOKENS = 256
+_EXEC_LOCK = threading.Lock()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -80,9 +106,12 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def dispatch(args: argparse.Namespace) -> int:
+_CLI_PARSER = build_parser()
+
+
+def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
     if args.command == "parse":
-        return melody_parser.run_from_args(args)
+        return melody_parser.run_from_args(args, allow_files=allow_files)
 
     elif args.command == "grid":
         return section_grid.run_from_args(args)
@@ -91,7 +120,6 @@ def dispatch(args: argparse.Namespace) -> int:
         return tritone_subs.run_from_args(args)
 
     elif args.command == "key":
-        from core import detect_key, parse_pitch_class
         try:
             raw_pitches = args.pitches.replace(",", " ").split()
             if not raw_pitches:
@@ -110,9 +138,8 @@ def dispatch(args: argparse.Namespace) -> int:
         return 0
 
     elif args.command == "harmonize":
-        from core import harmonize
         try:
-            notes = melody_parser.load_melody(args.input, args.format)
+            notes = melody_parser.load_melody(args.input, args.format, allow_files=allow_files)
         except Exception as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
@@ -141,17 +168,6 @@ def dispatch(args: argparse.Namespace) -> int:
         return 0
 
     elif args.command == "generate":
-        from core import (
-            RHYTHMS,
-            generate_voicing,
-            identify_chord,
-            name_pitch_set,
-            name_voicing,
-            optimize_voice_leading,
-            parse_vamp,
-        )
-        from generator import generate_song
-
         try:
             vamp_pcs = parse_vamp(args.vamp)
             song = generate_song(vamp_pcs, args.form, seed=args.seed)
@@ -179,12 +195,13 @@ def dispatch(args: argparse.Namespace) -> int:
 
                 for i, chord_pcs in enumerate(entry["vamp"]):
                     info = identify_chord(chord_pcs)
-                    row = [f"{i + 1}", info["symbol"], name_pitch_set(chord_pcs)]
+                    pitches_str = info.get("spelling") or name_pitch_set(chord_pcs)
+                    row = [f"{i + 1}", info["symbol"], pitches_str]
 
                     if args.voicing == "smooth":
                         voicing = optimize_voice_leading(prev_voicing, chord_pcs)
                     elif args.voicing:
-                        voicing = generate_voicing(chord_pcs, style=args.voicing)
+                        voicing = generate_voicing(chord_pcs, style=args.voicing, root=info["root"])
                     else:
                         voicing = None
 
@@ -204,7 +221,6 @@ def dispatch(args: argparse.Namespace) -> int:
         return 0
 
     elif args.command == "negative":
-        from core import identify_chord, name_pitch, negative_transform, parse_pitch_class
         try:
             root = parse_pitch_class(args.key)
             notes = melody_parser.parse_text(args.input)
@@ -217,11 +233,22 @@ def dispatch(args: argparse.Namespace) -> int:
             has_octaves = any(n["octave"] is not None for n in notes)
             orig_tokens = []
             neg_tokens = []
-            for n, npc in zip(notes, neg_pcs):
-                if has_octaves and n["octave"] is not None:
-                    orig_tokens.append(f"{n['name']}{n['octave']}")
-                    neg_tokens.append(f"{name_pitch(npc)}{n['octave']}")
-                else:
+
+            if has_octaves:
+                midi_notes = [
+                    n["pc"] + 12 * ((n["octave"] if n["octave"] is not None else 4) + 1)
+                    for n in notes
+                ]
+                neg_midis = negative_transform_midi(midi_notes, root)
+                for n, neg_m, npc in zip(notes, neg_midis, neg_pcs):
+                    if n["octave"] is not None:
+                        orig_tokens.append(f"{n['name']}{n['octave']}")
+                        neg_tokens.append(name_pitch_with_octave(neg_m))
+                    else:
+                        orig_tokens.append(n["name"])
+                        neg_tokens.append(name_pitch(npc))
+            else:
+                for n, npc in zip(notes, neg_pcs):
                     orig_tokens.append(n["name"])
                     neg_tokens.append(name_pitch(npc))
 
@@ -237,13 +264,12 @@ def dispatch(args: argparse.Namespace) -> int:
         return 0
 
     elif args.command == "modulate":
-        from core import name_pitch_set, parse_key_string, suggest_modulation
-
         try:
             k1 = parse_key_string(args.from_key)
             k2 = parse_key_string(args.to_key)
 
             results = suggest_modulation(k1, k2)
+            e_sharps = key_prefers_sharps(k2["root"], k2["scale"], k2.get("root_name"))
 
             print(f"# Modulation: {k1['name']} -> {k2['name']}")
             print(f"*Voice-Leading Profile:* {results['smoothness']}")
@@ -261,8 +287,10 @@ def dispatch(args: argparse.Namespace) -> int:
             print("## Dominant & Tritone-Sub Approaches")
             v7 = results["target_v7"]
             tt = results["tritone_sub_v7"]
-            print(f"- **Secondary Dominant (V7):** `{v7['name']}` ({name_pitch_set(v7['pcs'])})")
-            print(f"- **Tritone Substitution (bII7):** `{tt['name']}` ({name_pitch_set(tt['pcs'])})")
+            v7_pitches = v7.get("spelling") or name_pitch_set(v7["pcs"], prefer_sharps=e_sharps)
+            tt_pitches = tt.get("spelling") or name_pitch_set(tt["pcs"], prefer_sharps=False)
+            print(f"- **Secondary Dominant (V7):** `{v7['name']}` ({v7_pitches})")
+            print(f"- **Tritone Substitution (bII7):** `{tt['name']}` ({tt_pitches})")
 
             if results.get("common_tones"):
                 print()
@@ -281,28 +309,30 @@ def dispatch(args: argparse.Namespace) -> int:
     return 2
 
 
-ALLOWED_SUBCOMMANDS = ("parse", "grid", "subs", "key", "harmonize", "generate", "negative", "modulate")
-
-
 def normalize_cli_string(command_str: str) -> list[str]:
     """Normalize a user CLI string into an argv list, stripping optional leading 'python3 sandwich.py'."""
     cmd = command_str.strip()
-    for prefix in ("python3 sandwich.py", "python sandwich.py", "./sandwich.py", "sandwich.py"):
+    for prefix in ("python3 src/sandwich.py", "python src/sandwich.py", "python3 sandwich.py", "python sandwich.py", "./sandwich.py", "sandwich.py"):
         if cmd.startswith(prefix):
             cmd = cmd[len(prefix):].strip()
             break
     return shlex.split(cmd)
 
 
-def execute_command(command: Union[str, list[str]]) -> tuple[int, str, str]:
+def execute_command(command: Union[str, list[str]], allow_files: bool = True) -> tuple[int, str, str]:
     """
     Execute a sandwich CLI command in-process and capture (exit_code, stdout, stderr).
-    Safe for web requests without spawning subprocesses.
+    Thread-safe and safe for web requests without spawning subprocesses.
     """
+    if isinstance(command, str) and len(command) > MAX_COMMAND_LENGTH:
+        return 2, "", f"Error: Command exceeds maximum length ({MAX_COMMAND_LENGTH} characters)."
     try:
         parts = normalize_cli_string(command) if isinstance(command, str) else list(command)
     except Exception as e:
         return 2, "", f"Error parsing command: {e}"
+
+    if len(parts) > MAX_COMMAND_TOKENS:
+        return 2, "", f"Error: Command exceeds maximum token count ({MAX_COMMAND_TOKENS})."
 
     if not parts or parts[0] not in ALLOWED_SUBCOMMANDS:
         return (
@@ -311,27 +341,26 @@ def execute_command(command: Union[str, list[str]]) -> tuple[int, str, str]:
             f"Error: Invalid or disallowed command. Available: {', '.join(ALLOWED_SUBCOMMANDS)}",
         )
 
-    parser = build_parser()
     out_buf = io.StringIO()
     err_buf = io.StringIO()
 
-    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-        try:
-            args = parser.parse_args(parts)
-            code = dispatch(args)
-        except SystemExit as exc:
-            code = int(exc.code) if isinstance(exc.code, int) else 2
-        except Exception as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            code = 2
+    with _EXEC_LOCK:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                args = _CLI_PARSER.parse_args(parts)
+                code = dispatch(args, allow_files=allow_files)
+            except SystemExit as exc:
+                code = int(exc.code) if isinstance(exc.code, int) else 2
+            except Exception as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                code = 2
 
     return code, out_buf.getvalue(), err_buf.getvalue()
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    return dispatch(args)
+    args = _CLI_PARSER.parse_args(argv)
+    return dispatch(args, allow_files=True)
 
 
 if __name__ == "__main__":

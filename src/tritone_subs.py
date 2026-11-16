@@ -22,16 +22,20 @@ from typing import Optional
 
 from core import (
     NAMES_FLAT,
-    NAMES_SHARP,
-    PARSE_MAP,
     QUALITIES,
-    QUALITY_DEGREES,
-    get_spelled_pitch,
+    format_chord_symbol,
     infer_root,
     name_pitch_set,
     parse_pitch_class,
     spell_chord,
 )
+
+QUALITY_PRIORITY = {
+    "7": 0, "m7": 1, "m7b5": 2, "dim7": 3, "maj7": 4, "mmaj7": 5,
+    "9": 6, "m9": 7, "maj9": 8, "augmaj7": 9, "aug7": 10, "7sus4": 11,
+    "6": 12, "m6": 13, "maj": 14, "min": 15, "dim": 16, "aug": 17,
+    "sus2": 18, "sus4": 19, "quartal3": 20, "quartal4": 21,
+}
 
 
 def parse_pitches(s: str) -> list[int]:
@@ -53,10 +57,7 @@ def common_tones(a: set[int], b: set[int]) -> int:
 
 
 def has_tritone_relation(orig: set[int], cand: set[int]) -> bool:
-    for p in orig:
-        if ((p + 6) % 12) in cand:
-            return True
-    return False
+    return any(((p + 6) % 12) in cand for p in orig)
 
 
 def get_internal_tritones(pcs: set[int]) -> set[frozenset[int]]:
@@ -66,8 +67,33 @@ def get_internal_tritones(pcs: set[int]) -> set[frozenset[int]]:
     for i in range(len(pcs_list)):
         for j in range(i + 1, len(pcs_list)):
             if (pcs_list[i] - pcs_list[j]) % 12 == 6:
-                tritones.add(frozenset([pcs_list[i], pcs_list[j]]))
+                tritones.add(frozenset((pcs_list[i], pcs_list[j])))
     return tritones
+
+
+# Precompute chord catalog once at import time for fast candidate generation
+_CHORD_CATALOG: list[dict] = []
+_seen_catalog_keys: set[tuple[str, frozenset[int]]] = set()
+for _q_name, _intervals in QUALITIES.items():
+    _iv_len = len(_intervals)
+    for _r in range(12):
+        _pcs_frozen = frozenset((_r + iv) % 12 for iv in _intervals)
+        _cat_key = (_q_name, _pcs_frozen)
+        if _cat_key in _seen_catalog_keys:
+            continue
+        _seen_catalog_keys.add(_cat_key)
+        _pcs_set = set(_pcs_frozen)
+        _root_name = NAMES_FLAT[_r]
+        _CHORD_CATALOG.append({
+            "root": _r,
+            "quality": _q_name,
+            "interval_len": _iv_len,
+            "label": format_chord_symbol(_r, _q_name),
+            "spelling": spell_chord(_root_name, _q_name, _pcs_set),
+            "pcs_frozen": _pcs_frozen,
+            "pcs": _pcs_set,
+            "tritones": frozenset(get_internal_tritones(_pcs_set)),
+        })
 
 
 def generate_candidates(
@@ -77,68 +103,51 @@ def generate_candidates(
     all_qualities: bool = False,
 ) -> list[dict]:
     """
-    Enumerate candidate substitutions.
-    For each chord quality, build that quality on every root, then filter:
-    - exclude the literal original pitch set
-    - require a tritone relation with the original
+    Enumerate candidate substitutions from the precomputed chord catalog.
+    Filters out the literal original pitch set and requires a tritone relation.
     """
-    candidates = []
-    seen_keys = set()
-    orig_tritones = get_internal_tritones(orig_pcs)
-    orig_size = len(orig_pcs)
+    orig_frozen = frozenset(p % 12 for p in orig_pcs)
+    orig_tritones = get_internal_tritones(set(orig_frozen))
+    orig_tritone_partners = frozenset((p + 6) % 12 for p in orig_frozen)
+    orig_size = len(orig_frozen)
 
-    actual_root = orig_root if orig_root is not None else infer_root(orig_pcs)
+    actual_root = orig_root if orig_root is not None else infer_root(set(orig_frozen))
     tritone_of_root = (actual_root + 6) % 12
     tritone_of_fifth = (actual_root + 7 + 6) % 12
 
-    for q_name, intervals in QUALITIES.items():
-        if not all_qualities and len(intervals) not in (4, orig_size):
+    candidates = []
+    for entry in _CHORD_CATALOG:
+        if not all_qualities and entry["interval_len"] not in (4, orig_size):
             continue
-        for r in range(12):
-            pcs = frozenset((r + iv) % 12 for iv in intervals)
-            if pcs == frozenset(orig_pcs):
-                continue
-            if not has_tritone_relation(orig_pcs, set(pcs)):
-                continue
-            key = (q_name, frozenset(pcs))
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
+        pcs_frozen = entry["pcs_frozen"]
+        if pcs_frozen == orig_frozen:
+            continue
+        if not (orig_tritone_partners & pcs_frozen):
+            continue
 
-            ct = common_tones(set(orig_pcs), set(pcs))
-            cand_tritones = get_internal_tritones(set(pcs))
-            preserved = len(orig_tritones & cand_tritones)
-
+        r = entry["root"]
+        if r == tritone_of_root:
+            root_priority = 2
+        elif r == tritone_of_fifth:
+            root_priority = 1
+        else:
             root_priority = 0
-            if r == tritone_of_root:
-                root_priority = 2
-            elif r == tritone_of_fifth:
-                root_priority = 1
 
-            tritone_root = any(((r - p) % 12) == 6 for p in orig_pcs)
-
-            root_name = NAMES_FLAT[r]
-            candidates.append({
-                "label": f"{root_name}{q_name if q_name not in ('maj', 'min') else ('' if q_name == 'maj' else 'm')}",
-                "spelling": spell_chord(root_name, q_name, set(pcs)),
-                "root": r,
-                "quality": q_name,
-                "pcs": set(pcs),
-                "common_tones": ct,
-                "preserved_tritones": preserved,
-                "tritone_root": tritone_root,
-                "root_priority": root_priority,
-            })
+        candidates.append({
+            "label": entry["label"],
+            "spelling": entry["spelling"],
+            "root": r,
+            "quality": entry["quality"],
+            "pcs": set(pcs_frozen),
+            "common_tones": len(orig_frozen & pcs_frozen),
+            "preserved_tritones": len(orig_tritones & entry["tritones"]),
+            "tritone_root": r in orig_tritone_partners,
+            "root_priority": root_priority,
+        })
     return candidates
 
 
 def rank_candidates(cands: list[dict]) -> list[dict]:
-    quality_priority = {
-        "7": 0, "m7": 1, "m7b5": 2, "dim7": 3, "maj7": 4, "mmaj7": 5,
-        "9": 6, "m9": 7, "maj9": 8, "augmaj7": 9, "aug7": 10, "7sus4": 11,
-        "6": 12, "m6": 13, "maj": 14, "min": 15, "dim": 16, "aug": 17,
-        "sus2": 18, "sus4": 19, "quartal3": 20, "quartal4": 21,
-    }
     return sorted(
         cands,
         key=lambda c: (
@@ -146,20 +155,21 @@ def rank_candidates(cands: list[dict]) -> list[dict]:
             -c["root_priority"],
             -int(c["tritone_root"]),
             -c["common_tones"],
-            quality_priority.get(c["quality"], 99),
+            QUALITY_PRIORITY.get(c["quality"], 99),
             c["root"],
         ),
     )
 
 
 def render_table(orig_label: str, orig_pcs: set[int], cands: list[dict], top_n: int) -> str:
-    lines = []
-    lines.append(f"# tritone substitution candidates for {orig_label}")
-    lines.append("")
-    lines.append(f"original pitch classes: {name_pitch_set(orig_pcs)}")
-    lines.append("")
-    lines.append("| candidate | pitches | common tones | notes |")
-    lines.append("|---|---|---|---|")
+    lines = [
+        f"# tritone substitution candidates for {orig_label}",
+        "",
+        f"original pitch classes: {name_pitch_set(orig_pcs)}",
+        "",
+        "| candidate | pitches | common tones | notes |",
+        "|---|---|---|---|",
+    ]
     for c in cands[:top_n]:
         notes = []
         if c["preserved_tritones"] > 0:
@@ -200,6 +210,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_from_args(args: argparse.Namespace) -> int:
+    if args.top <= 0 or args.top > 100:
+        print("error: --top must be between 1 and 100", file=sys.stderr)
+        return 2
     if args.root and args.quality:
         try:
             r = parse_pitch_class(args.root)

@@ -3,12 +3,12 @@ import os
 import re
 from typing import Optional
 
-from fastapi import FastAPI, Form, Query
+from fastapi import FastAPI, Form, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
-from jinja2 import Environment, BaseLoader
-from pydantic import BaseModel
+from jinja2 import BaseLoader, Environment
+from pydantic import BaseModel, Field
 
-from sandwich import ALLOWED_SUBCOMMANDS, execute_command
+from sandwich import ALLOWED_SUBCOMMANDS, MAX_COMMAND_LENGTH, execute_command
 
 app = FastAPI(
     title="Sandwich 🥪 Music Theory Toolkit",
@@ -16,15 +16,44 @@ app = FastAPI(
     version="2.0.0",
 )
 
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "connect-src 'self'; "
+        "img-src 'self' data:; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none'"
+    ),
+}
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    for header, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(header, value)
+    return response
+
 jinja_env = Environment(loader=BaseLoader(), autoescape=True)
+
+_CODE_RE = re.compile(r"`([^`]+)`")
+_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
+_ITALIC_RE = re.compile(r"\*([^*]+)\*")
 
 
 def _format_inline_md(text: str) -> str:
     """Escape HTML and render basic inline Markdown (**bold**, *italic*, `code`)."""
     escaped = html.escape(text)
-    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
-    escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
-    escaped = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", escaped)
+    escaped = _CODE_RE.sub(r"<code>\1</code>", escaped)
+    escaped = _BOLD_RE.sub(r"<strong>\1</strong>", escaped)
+    escaped = _ITALIC_RE.sub(r"<em>\1</em>", escaped)
     return escaped
 
 
@@ -442,40 +471,30 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
         </div>
 
-        {% if command %}
-        <div class="output-section">
+        <div id="output-section" class="output-section" {% if not command %}style="display:none;"{% endif %}>
             <div class="output-header">
                 <h2>output</h2>
-                {% if stdout %}
-                <div class="view-tabs">
+                <div id="view-tabs" class="view-tabs" {% if not stdout %}style="display:none;"{% endif %}>
                     <button type="button" class="secondary" onclick="toggleView('rendered')">formatted</button>
                     <button type="button" class="secondary" onclick="toggleView('raw')">raw markdown</button>
-                    <button type="button" class="secondary" onclick="copyRaw()">copy</button>
+                    <button type="button" id="copy-btn" class="secondary" onclick="copyRaw()">copy</button>
                 </div>
-                {% endif %}
             </div>
 
-            {% if stderr %}
-            <div class="error-banner">{{ stderr }}</div>
-            {% endif %}
+            <div id="error-banner" class="error-banner" {% if not stderr %}style="display:none;"{% endif %}>{{ stderr }}</div>
 
-            {% if stdout %}
-            <div id="view-rendered" class="rendered-output">
+            <div id="view-rendered" class="rendered-output" {% if not stdout %}style="display:none;"{% endif %}>
                 {{ rendered_html|safe }}
             </div>
             <pre id="view-raw" class="raw-output" style="display:none;">{{ stdout }}</pre>
-            {% elif not stderr %}
-            <pre class="raw-output">(No output)</pre>
-            {% endif %}
         </div>
-        {% endif %}
 
         <details class="cli-ref">
             <summary>cli command syntax reference</summary>
             <div class="ref-grid">
                 <div class="ref-card">
                     <code>parse "&lt;notes&gt;" [--format text|lilypond|musicxml]</code>
-                    Parse pitches with optional octave and duration tags (<code>w, h, q, e, s, t</code> or <code>:1.5</code>).
+                    Parse pitches with optional octave and duration tags (<code>w, h, q, e, s, t</code>, <code>.</code>, or <code>:1.5</code>).
                 </div>
                 <div class="ref-card">
                     <code>grid --length-sec N --tempo BPM --meter N/D --top FORM [--sub ...]</code>
@@ -510,12 +529,56 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
 
     <script>
+        let currentViewMode = 'rendered';
+
+        async function executeViaApi(cmd) {
+            const resp = await fetch('/api/run', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ command: cmd })
+            });
+            const data = await resp.json();
+            const outSec = document.getElementById('output-section');
+            const tabs = document.getElementById('view-tabs');
+            const errBanner = document.getElementById('error-banner');
+            const rendered = document.getElementById('view-rendered');
+            const raw = document.getElementById('view-raw');
+
+            outSec.style.display = 'block';
+            if (data.stderr) {
+                errBanner.textContent = data.stderr;
+                errBanner.style.display = 'block';
+            } else {
+                errBanner.textContent = '';
+                errBanner.style.display = 'none';
+            }
+
+            if (data.stdout) {
+                tabs.style.display = 'flex';
+                rendered.innerHTML = data.rendered_html || '';
+                raw.textContent = data.stdout;
+                toggleView(currentViewMode);
+            } else {
+                tabs.style.display = 'none';
+                rendered.style.display = 'none';
+                raw.style.display = data.stderr ? 'none' : 'block';
+                if (!data.stderr) raw.textContent = '(No output)';
+            }
+
+            const url = new URL(window.location.href);
+            url.pathname = '/';
+            url.searchParams.set('cmd', cmd);
+            window.history.replaceState({}, '', url);
+        }
+
         function runPreset(cmd) {
             const el = document.getElementById('command');
             el.value = cmd;
-            document.getElementById('cmd-form').submit();
+            executeViaApi(cmd).catch(() => document.getElementById('cmd-form').submit());
         }
+
         function toggleView(mode) {
+            currentViewMode = mode;
             const rendered = document.getElementById('view-rendered');
             const raw = document.getElementById('view-raw');
             if (!rendered || !raw) return;
@@ -527,15 +590,31 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 raw.style.display = 'none';
             }
         }
+
         function copyRaw() {
             const raw = document.getElementById('view-raw');
+            const btn = document.getElementById('copy-btn');
             if (!raw) return;
-            navigator.clipboard.writeText(raw.innerText);
+            navigator.clipboard.writeText(raw.textContent || raw.innerText).then(() => {
+                if (btn) {
+                    const prev = btn.textContent;
+                    btn.textContent = 'copied!';
+                    setTimeout(() => { btn.textContent = prev; }, 1200);
+                }
+            });
         }
+
+        document.getElementById('cmd-form').addEventListener('submit', function(e) {
+            const cmd = document.getElementById('command').value.trim();
+            if (!cmd) return;
+            e.preventDefault();
+            executeViaApi(cmd).catch(() => this.submit());
+        });
+
         document.getElementById('command').addEventListener('keydown', function(e) {
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                 e.preventDefault();
-                document.getElementById('cmd-form').submit();
+                document.getElementById('cmd-form').requestSubmit();
             }
         });
     </script>
@@ -543,14 +622,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
+_INDEX_TEMPLATE = jinja_env.from_string(HTML_TEMPLATE)
+
 
 class CommandRequest(BaseModel):
-    command: str
+    command: str = Field(..., max_length=MAX_COMMAND_LENGTH)
 
 
 def _render_page(command: str = "", stdout: str = "", stderr: str = "") -> str:
-    template = jinja_env.from_string(HTML_TEMPLATE)
-    return template.render(
+    return _INDEX_TEMPLATE.render(
         command=command,
         stdout=stdout,
         stderr=stderr,
@@ -568,7 +648,7 @@ async def healthz():
 @app.get("/", response_class=HTMLResponse)
 async def get_index(cmd: Optional[str] = Query(default=None)):
     if cmd:
-        _, stdout, stderr = execute_command(cmd)
+        _, stdout, stderr = execute_command(cmd, allow_files=False)
         return _render_page(command=cmd, stdout=stdout, stderr=stderr)
     return _render_page()
 
@@ -577,13 +657,13 @@ async def get_index(cmd: Optional[str] = Query(default=None)):
 async def run_command_form(command: str = Form(default="")):
     if not command.strip():
         return _render_page(command="", stdout="", stderr="Error: Please enter a command.")
-    _, stdout, stderr = execute_command(command)
+    _, stdout, stderr = execute_command(command, allow_files=False)
     return _render_page(command=command, stdout=stdout, stderr=stderr)
 
 
 @app.post("/api/run", response_class=JSONResponse)
 async def run_command_api(req: CommandRequest):
-    code, stdout, stderr = execute_command(req.command)
+    code, stdout, stderr = execute_command(req.command, allow_files=False)
     combined = stdout
     if stderr:
         combined = f"{stdout}\n{stderr}".strip() if stdout else stderr.strip()
@@ -594,6 +674,7 @@ async def run_command_api(req: CommandRequest):
             "command": req.command,
             "stdout": stdout,
             "stderr": stderr,
+            "rendered_html": render_markdown_to_html(stdout),
             "output": combined,
         },
     )

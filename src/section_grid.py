@@ -7,13 +7,21 @@ output a bar grid with timestamps for every section node in the tree
 """
 
 import argparse
-import sys
 from dataclasses import dataclass, field
+import math
+import sys
 from typing import Optional
 from core import format_duration as fmt_time
 
 GREEK_LOWER = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"]
 ROMAN_NUMERALS = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii"]
+
+MAX_TOP_SECTIONS = 64
+MAX_TREE_LEAVES = 512
+MAX_LENGTH_SEC = 36000.0
+MAX_TEMPO = 1000.0
+MAX_OSTINATO_BARS = 256
+MAX_TOTAL_BARS = 50000
 
 
 @dataclass
@@ -33,8 +41,8 @@ def parse_meter(s: str) -> tuple[int, int]:
         raise ValueError(f"bad meter (expected N/D, e.g. 4/4): {s!r}")
     n, d = s.split("/", 1)
     num, den = int(n), int(d)
-    if num <= 0 or den <= 0:
-        raise ValueError(f"meter values must be positive: {s!r}")
+    if num <= 0 or den <= 0 or num > 64 or den > 64:
+        raise ValueError(f"meter values must be between 1 and 64: {s!r}")
     return num, den
 
 
@@ -73,12 +81,15 @@ def build_tree(
     sub3s: Optional[dict[str, list[str]]] = None,
 ) -> Node:
     """
-    build the recursive tree.
+    build the recursive tree with bounded node/leaf counts.
     """
+    clean_top = [ch for ch in top if ch.strip()]
+    if len(clean_top) > MAX_TOP_SECTIONS:
+        raise ValueError(f"top structure exceeds maximum length ({MAX_TOP_SECTIONS})")
+
     root = Node(label="root", path="root")
-    for top_letter in top:
-        if not top_letter.strip():
-            continue
+    leaf_count = 0
+    for top_letter in clean_top:
         upper = top_letter.upper()
         node = Node(label=upper, path=f"{upper}")
         sub_pattern = subs.get(upper) or subs.get(top_letter)
@@ -94,8 +105,23 @@ def build_tree(
                                 greek_node.children.append(
                                     Node(label=rn, path=f"{greek_node.path}.{rn}")
                                 )
+                                leaf_count += 1
+                                if leaf_count > MAX_TREE_LEAVES:
+                                    raise ValueError(f"section tree exceeds maximum leaf count ({MAX_TREE_LEAVES})")
+                        else:
+                            leaf_count += 1
+                            if leaf_count > MAX_TREE_LEAVES:
+                                raise ValueError(f"section tree exceeds maximum leaf count ({MAX_TREE_LEAVES})")
                         sub_node.children.append(greek_node)
+                else:
+                    leaf_count += 1
+                    if leaf_count > MAX_TREE_LEAVES:
+                        raise ValueError(f"section tree exceeds maximum leaf count ({MAX_TREE_LEAVES})")
                 node.children.append(sub_node)
+        else:
+            leaf_count += 1
+            if leaf_count > MAX_TREE_LEAVES:
+                raise ValueError(f"section tree exceeds maximum leaf count ({MAX_TREE_LEAVES})")
         root.children.append(node)
     return root
 
@@ -114,12 +140,14 @@ def assign_bars(root: Node, total_bars: int, ostinato_bars: int) -> tuple[int, i
     distribute total_bars among leaves while preserving identical leaf counts/durations
     for identical top-level section letters.
     """
-    if ostinato_bars <= 0:
-        raise ValueError("ostinato_bars must be positive")
+    if ostinato_bars <= 0 or ostinato_bars > MAX_OSTINATO_BARS:
+        raise ValueError(f"ostinato_bars must be between 1 and {MAX_OSTINATO_BARS}")
+    if total_bars < 0 or total_bars > MAX_TOTAL_BARS:
+        raise ValueError(f"total_bars exceeds maximum allowed ({MAX_TOTAL_BARS})")
+
     leaves = collect_leaves(root)
     if not leaves or root.is_leaf():
         return 0, 0
-    total_cycles = total_bars // ostinato_bars
 
     occurrences_by_letter: dict[str, list[Node]] = {}
     K_by_letter: dict[str, int] = {}
@@ -148,16 +176,11 @@ def assign_bars(root: Node, total_bars: int, ostinato_bars: int) -> tuple[int, i
     current = min_cycles_needed
 
     sorted_letters = sorted(weight, key=lambda L: weight[L])
-    while current < total_cycles:
-        added = False
-        for L in sorted_letters:
-            if current + weight[L] <= total_cycles:
-                cpl[L] += 1
-                current += weight[L]
-                added = True
-                break
-        if not added:
-            break
+    for L in sorted_letters:
+        if weight[L] > 0 and current + weight[L] <= total_cycles:
+            k = (total_cycles - current) // weight[L]
+            cpl[L] += k
+            current += k * weight[L]
 
     bar_cursor = 0
     for top_node in root.children:
@@ -236,8 +259,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run_from_args(args: argparse.Namespace) -> int:
     try:
-        if args.tempo <= 0 or args.length_sec <= 0:
-            raise ValueError("tempo and length-sec must be positive")
+        if not math.isfinite(args.tempo) or not math.isfinite(args.length_sec):
+            raise ValueError("tempo and length-sec must be finite numbers")
+        if args.tempo <= 0 or args.tempo > MAX_TEMPO:
+            raise ValueError(f"tempo must be between 0 and {MAX_TEMPO:g}")
+        if args.length_sec <= 0 or args.length_sec > MAX_LENGTH_SEC:
+            raise ValueError(f"length-sec must be between 0 and {MAX_LENGTH_SEC:g}")
         bps, denom = parse_meter(args.meter)
         # Account for denominator relative to quarter note (tempo in BPM = quarter notes per minute)
         sec_per_bar = (60.0 / args.tempo) * bps * (4.0 / denom)
