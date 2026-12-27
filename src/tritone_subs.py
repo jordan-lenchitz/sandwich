@@ -22,6 +22,7 @@ from core import (
     QUALITIES,
     detect_enharmonic_preference,
     format_chord_symbol,
+    format_table,
     identify_chord,
     infer_root,
     name_pitch,
@@ -325,19 +326,15 @@ def render_table(
     prefer_sharps: bool = False,
 ) -> str:
     lines = [
-        f"# tritone substitution candidates for {orig_label}",
+        f"Tritone substitution candidates for {orig_label}",
         "",
-        f"original pitch classes: {name_pitch_set(orig_pcs, prefer_sharps=prefer_sharps)}",
+        f"Original pitch classes: {name_pitch_set(orig_pcs, prefer_sharps=prefer_sharps)}",
     ]
     if ii_v_pair:
         lines.append(
-            f"related ii-V pair: {ii_v_pair['original_ii_v']}  =>  {ii_v_pair['tritone_ii_v']}"
+            f"Related ii-V pair: {ii_v_pair['original_ii_v']}  =>  {ii_v_pair['tritone_ii_v']}"
         )
-    lines.extend([
-        "",
-        "| candidate | pitches | common tones | notes |",
-        "|---|---|---|---|",
-    ])
+    rows: list[list[str]] = []
     for c in cands[:top_n]:
         notes = c.get("notes")
         if notes is None:
@@ -361,9 +358,14 @@ def render_table(
             else:
                 notes.append("jarring; structural use")
 
-        lines.append(
-            f"| {c['label']} | {c.get('spelling') or name_pitch_set(c['pcs'])} | {c['common_tones']} | {'; '.join(notes)} |"
-        )
+        rows.append([
+            str(c["label"]),
+            c.get("spelling") or name_pitch_set(c["pcs"]),
+            str(c["common_tones"]),
+            "; ".join(notes),
+        ])
+    lines.append("")
+    lines.append(format_table(["Candidate", "Pitches", "Common Tones", "Notes"], rows, right_align={2}))
     return "\n".join(lines)
 
 

@@ -34,7 +34,7 @@ jobs:
         with:
           python-version: "3.15"
       - name: install
-        run: python -m pip install --upgrade pip -r requirements.txt pytest pytest-cov hypothesis httpx
+        run: python -m pip install --upgrade pip -r requirements.txt pytest pytest-cov hypothesis httpx2
       - name: pytest
         env:
           SANDWICH_FUZZ_ITERS: "300"
@@ -60,12 +60,10 @@ jobs:
           python sandwich.py modulate "C major" "g# minor" --all-24
           python sandwich.py modulate "bb minor" "G major" --harmonic-minor
           python sandwich.py modulate "g minor" "E major" --picardy --harmonic-minor
-          python sandwich.py cycle --preset kapustin
-          python sandwich.py cycle --preset shostakovich --json
           python sandwich.py harmonize "c4q d4e e4e f4q g4q a4q b4q c5h" --voicing smooth
           python sandwich.py negative "c4 e4 g4 b4" --key "C major"
           python sandwich.py grid --length-sec 240 --tempo 80 --meter 4/4 --top ABACABA --sub "A=aaba,B=aabc,C=aabc"
-          python sandwich.py generate "ab c eb g | ab c d f | ab c eb g | ab c db f" --form ABACA --voicing drop2 --rhythm bossa --seed 7
+          python sandwich.py generate "ab c eb g | ab c d f | ab c eb g | ab c db f" --form ABACA --voicing drop2 --seed 7
           python sandwich.py key "a b c d e f g# a"
           python sandwich.py parse "c4q.. | d4e e4e f4h"
 
@@ -87,5 +85,4 @@ jobs:
             sleep 0.5
           done
           curl -fsS http://127.0.0.1:8080/healthz | grep '"ok"'
-          curl -fsS -o /tmp/cli.zip http://127.0.0.1:8080/download/sandwich-cli.zip
-          python3 -m zipfile -t /tmp/cli.zip
+          curl -fsS http://127.0.0.1:8080/ | grep -i 'what would you like to do?'

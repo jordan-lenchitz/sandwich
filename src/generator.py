@@ -10,7 +10,7 @@ import random
 from types import ModuleType
 from typing import Callable, Optional, Union
 
-from core import QUALITIES, SCALES, apply_plr, infer_root
+from core import QUALITIES, SCALES, infer_root
 
 RNGType = Union[random.Random, ModuleType]
 
@@ -111,39 +111,6 @@ def rule_chromatic_mediant(vamp: list[set[int]], rng: Optional[random.Random] = 
     r = rng or random
     shift = r.choice((-4, -3, 3, 4))
     return [{(p + shift) % 12 for p in pcs} for pcs in vamp]
-
-
-def rule_kapustin_shift(vamp: list[set[int]]) -> list[set[int]]:
-    """
-    Apply a Kapustin Op. 82 minimally smooth key-area shift (Lenchitz 2017):
-    - If the opening tonic is major, apply PLP (hexatonic pole: down a M3 + mode flip).
-    - If the opening tonic is minor, apply PRP (tritone-axis exchange: down a m3 + mode flip).
-    """
-    if not vamp:
-        return []
-    tonic, is_minor = _vamp_tonic_and_mode(vamp)
-    word = "PRP" if is_minor else "PLP"
-    new_tonic, new_minor = apply_plr(tonic, is_minor, word)
-    semitone_shift = (new_tonic - tonic) % 12
-
-    new_vamp = []
-    for pcs in vamp:
-        shifted = {(p + semitone_shift) % 12 for p in pcs}
-        r = infer_root(shifted)
-        rel = {(p - r) % 12 for p in shifted}
-        # Flip the tonic quality to match the target modality while preserving extensions
-        if r == new_tonic:
-            if new_minor and 4 in rel:
-                rel.remove(4)
-                rel.add(3)
-                if 11 in rel:
-                    rel.remove(11)
-                    rel.add(10)
-            elif not new_minor and 3 in rel:
-                rel.remove(3)
-                rel.add(4)
-        new_vamp.append({(r + iv) % 12 for iv in rel})
-    return new_vamp
 
 
 def rule_modal_mixture(vamp: list[set[int]]) -> list[set[int]]:
@@ -387,7 +354,6 @@ RULE_SPECS: list[tuple[str, Callable, str]] = [
     ("Tritone Subs", rule_tritone_subs, "cadential"),
     ("Relative Key", rule_relative_key, "key_shift"),
     ("Chromatic Mediant", rule_chromatic_mediant, "key_shift"),
-    ("Kapustin Shift (PLP/PRP)", rule_kapustin_shift, "key_shift"),
     ("Modal Mixture", rule_modal_mixture, "color"),
     ("Pedal Point", rule_pedal_point, "color"),
     ("Secondary Dominants", rule_secondary_dominants, "cadential"),

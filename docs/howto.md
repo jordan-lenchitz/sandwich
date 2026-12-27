@@ -25,17 +25,9 @@ analyzes modulation paths and common-tone functional voice-leading between two k
     python3 sandwich.py modulate "bb minor" "G major" --harmonic-minor
     python3 sandwich.py modulate "g minor" "E major" --picardy --harmonic-minor
 
-## cycle
-
-analyzes a sequence of keys and tracks shared-pitch functional paths across groups (for example, groups of 4 in Kapustin Op. 82 where a single common pitch traces ^3 -> ^6 -> ^7 -> ^3 = T -> P -> D -> T).
-
-    python3 sandwich.py cycle --preset kapustin
-    python3 sandwich.py cycle --preset shostakovich
-    python3 sandwich.py cycle --keys "C major, g# minor, F major, c# minor" --group-size 4
-
 ## harmonize
 
-builds a global functional harmonization for a melody using dynamic programming, harmonic rhythm (--rhythm auto, beat, half, bar, note), secondary dominants, modal mixture, and optional voicings (--voicing closed, drop2, drop3, smooth).
+builds a global functional harmonization for a melody using dynamic programming, secondary dominants, modal mixture, and optional voicings (--voicing closed, drop2, drop3, smooth).
 
     python3 sandwich.py harmonize "c4q d4e e4e f4q g4q a4q b4q c5h" --voicing smooth
     python3 sandwich.py harmonize "a4 b4 c5 d5 e5 f5 g#5 a5" --sevenths --voicing drop2
@@ -55,9 +47,9 @@ builds a recursive song structure grid with bar counts and timestamps, preservin
 
 ## generate
 
-builds a multi-section progression from a vamp of chords separated by | using compatible harmonic transformation rules (tritone subs, relative key, kapustin PLP/PRP shift, modal mixture, secondary dominants, backdoor subs, coltrane changes, and more).
+builds a multi-section progression from a vamp of chords separated by | using compatible harmonic transformation rules (tritone subs, relative key, chromatic mediant, modal mixture, secondary dominants, backdoor subs, coltrane changes, and more).
 
-    python3 sandwich.py generate "ab c eb g | ab c d f | ab c eb g | ab c db f" --form ABACA --voicing drop2 --rhythm bossa --seed 7
+    python3 sandwich.py generate "ab c eb g | ab c d f | ab c eb g | ab c db f" --form ABACA --voicing drop2 --seed 7
 
 ## key
 

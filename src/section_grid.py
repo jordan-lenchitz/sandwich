@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from core import format_duration as fmt_time
+from core import format_table
 
 GREEK_LOWER = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"]
 ROMAN_NUMERALS = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii"]
@@ -249,15 +250,15 @@ def render_tree(root: Node, sec_per_bar: float, indent: int = 0, lines: Optional
 
 def render_leaves(root: Node, sec_per_bar: float) -> list[str]:
     leaves = collect_leaves(root)
-    out = ["| leaf path | bars | time |", "|---|---|---|"]
+    rows: list[list[str]] = []
     for n in leaves:
         if n.label == "root":
             continue
         t1 = fmt_time(bar_to_seconds(n.start_bar, sec_per_bar))
         t2 = fmt_time(bar_to_seconds(n.end_bar, sec_per_bar))
         bar_range = f"{n.start_bar + 1} to {n.end_bar}"
-        out.append(f"| {n.path} | {bar_range} | {t1} to {t2} |")
-    return out
+        rows.append([n.path, bar_range, f"{t1} to {t2}"])
+    return format_table(["Leaf Path", "Bars", "Time"], rows).splitlines()
 
 
 def build_grid_data(
@@ -364,22 +365,23 @@ def run_from_args(args: argparse.Namespace) -> int:
         print(json.dumps(data, indent=2))
         return 0
 
-    print("# section grid")
+    print("Section Grid")
     print(
-        f"target bars: {data['target_bars']} ({data['target_duration']}) | "
-        f"actual bars: {data['actual_bars']} ({data['actual_duration']}) | "
-        f"delta: {data['delta_bars']:+d} bars"
+        f"Target bars: {data['target_bars']} ({data['target_duration']}) | "
+        f"Actual bars: {data['actual_bars']} ({data['actual_duration']}) | "
+        f"Delta: {data['delta_bars']:+d} bars"
     )
     print()
-    print("## tree")
+    print("Tree")
     for line in data["tree_lines"]:
         print(line)
     print()
-    print("## leaf breakdown")
-    print("| leaf path | bars | time |")
-    print("|---|---|---|")
-    for lf in data["leaves"]:
-        print(f"| {lf['path']} | {lf['start_bar']} to {lf['end_bar']} | {lf['start_time']} to {lf['end_time']} |")
+    print("Leaf Breakdown")
+    rows = [
+        [lf["path"], f"{lf['start_bar']} to {lf['end_bar']}", f"{lf['start_time']} to {lf['end_time']}"]
+        for lf in data["leaves"]
+    ]
+    print(format_table(["Leaf Path", "Bars", "Time"], rows))
     return 0
 
 

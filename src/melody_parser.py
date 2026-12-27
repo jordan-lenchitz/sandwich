@@ -25,7 +25,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Optional
 
-from core import NAMES_FLAT, NAMES_SHARP, PARSE_MAP, name_pitch
+from core import NAMES_FLAT, NAMES_SHARP, PARSE_MAP, format_table, name_pitch
 
 DURATION_TAGS = {"w": 4.0, "h": 2.0, "q": 1.0, "e": 0.5, "s": 0.25, "t": 1.0 / 3}
 FILE_EXTENSIONS = {".txt", ".text", ".midi", ".mid", ".ly", ".lily", ".lilypond", ".xml", ".musicxml", ".mxl"}
@@ -554,30 +554,36 @@ def load_melody(input_arg: str, fmt: Optional[str] = None, allow_files: bool = T
 
 
 def render(notes: list[dict]) -> str:
-    lines = [
-        "| i | pitch | octave | start (quarter notes) | duration | pitch class |",
-        "|---|---|---|---|---|---|",
-    ]
+    rows: list[list[str]] = []
     for i, n in enumerate(notes):
         oct_str = str(n["octave"]) if n["octave"] is not None else "-"
-        lines.append(
-            f"| {i} | {n['name']} | {oct_str} | {n['start']:.3f} | {n['duration']:.3f} | {n['pc']} |"
-        )
-    return "\n".join(lines)
+        rows.append([
+            str(i),
+            n["name"],
+            oct_str,
+            f"{n['start']:.3f}",
+            f"{n['duration']:.3f}",
+            str(n["pc"]),
+        ])
+    return format_table(
+        ["#", "Pitch", "Octave", "Start (q)", "Duration", "PC"],
+        rows,
+        right_align={0, 2, 3, 4, 5},
+    )
 
 
 def format_parsed_melody(notes: list[dict]) -> str:
-    lines = ["# parsed melody", "", f"note count: {len(notes)}"]
+    lines = ["Parsed Melody", "", f"Note count: {len(notes)}"]
     if notes:
         total_dur = max(n["start"] + n["duration"] for n in notes)
-        lines.append(f"total duration: {total_dur:.3f} quarter notes")
+        lines.append(f"Total duration: {total_dur:.3f} quarter notes")
         pc_counts: dict[int, float] = {}
         for n in notes:
             pc_counts[n["pc"]] = pc_counts.get(n["pc"], 0.0) + n["duration"]
         ranked = sorted(pc_counts.items(), key=lambda kv: -kv[1])
-        lines.append("pitch class weight (by total duration):")
+        lines.append("Pitch class weight (by total duration):")
         for pc, w in ranked[:6]:
-            lines.append(f"  {NAMES_FLAT[pc]}: {w:.2f}")
+            lines.append(f"  {NAMES_FLAT[pc]:<3s} {w:>6.2f}")
     lines.append("")
     lines.append(render(notes))
     return "\n".join(lines)

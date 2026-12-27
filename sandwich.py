@@ -6,7 +6,7 @@ Zero third-party dependencies required (100% Python standard library).
 Works identically on Windows (cmd / PowerShell), macOS, and Linux:
     python sandwich.py subs "g b d f" --target c
     python3 sandwich.py modulate "C major" "g# minor" --all-24
-    python3 sandwich.py cycle --preset kapustin
+    python3 sandwich.py key "a b c d e f# g#"
 """
 
 import importlib.util

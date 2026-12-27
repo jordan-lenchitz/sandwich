@@ -3,16 +3,13 @@ main.py - FastAPI web service for the sandwich music theory workbench.
 
 - Zero audio APIs.
 - Structured JSON endpoints for every music-theory engine module.
-- Full CLI parity via /api/run, ?cmd= URLs, and docs/howto.md.
-- Standalone pure-Python stdlib CLI ZIP bundle at /download/sandwich-cli.zip.
+- Interactive button-driven web UI plus CLI parity via /api/run and docs/howto.md.
 """
 
 import html
-import io
 import os
 import re
 import sys
-import zipfile
 from typing import Optional
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -28,12 +25,7 @@ import melody_parser
 import section_grid
 import tritone_subs
 from core import (
-    KAPUSTIN_OP82_KEYS,
-    KAPUSTIN_OP82_PICARDY_INDICES,
-    RHYTHMS,
     SCALES,
-    SHOSTAKOVICH_OP87_KEYS,
-    analyze_key_sequence,
     detect_enharmonic_preference,
     detect_key,
     generate_voicing,
@@ -72,6 +64,7 @@ SECURITY_HEADERS = {
         "default-src 'self'; "
         "script-src 'self' 'unsafe-inline'; "
         "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self'; "
         "connect-src 'self'; "
         "img-src 'self' data:; "
         "object-src 'none'; "
@@ -194,13 +187,6 @@ class ModulateRequest(BaseModel):
     all_24: bool = False
 
 
-class CycleRequest(BaseModel):
-    preset: Optional[str] = Field(default=None, max_length=32)
-    keys: Optional[str] = Field(default=None, max_length=1500)
-    picardy_at: Optional[str] = Field(default="", max_length=128)
-    group_size: int = Field(default=4, ge=2, le=12)
-
-
 class SubsRequest(BaseModel):
     pitches: Optional[str] = Field(default=None, max_length=256)
     root: Optional[str] = Field(default=None, max_length=16)
@@ -214,7 +200,6 @@ class HarmonizeRequest(BaseModel):
     input: str = Field(..., max_length=4000)
     format: Optional[str] = Field(default="text", max_length=16)
     voicing: Optional[str] = Field(default="smooth", max_length=16)
-    rhythm: str = Field(default="auto", max_length=16)
     sevenths: bool = False
     key: Optional[str] = Field(default=None, max_length=64)
 
@@ -239,7 +224,6 @@ class GenerateRequest(BaseModel):
     vamp: str = Field(..., max_length=1000)
     form: str = Field(default="ABACA", max_length=64)
     voicing: Optional[str] = Field(default=None, max_length=16)
-    rhythm: Optional[str] = Field(default=None, max_length=32)
     seed: Optional[int] = None
 
 
@@ -255,6 +239,28 @@ class KeyRequest(BaseModel):
 # =============================================================================
 # Web & Health Routes
 # =============================================================================
+
+_ALLOWED_FONTS = {
+    "OpenDyslexic-Regular.woff",
+    "OpenDyslexic-Bold.woff",
+}
+
+
+@app.get("/fonts/{font_name}")
+async def serve_font(font_name: str):
+    if font_name not in _ALLOWED_FONTS:
+        raise HTTPException(status_code=404, detail="Font not found")
+    font_path = os.path.join(_THIS_DIR, "static", "fonts", font_name)
+    if not os.path.isfile(font_path):
+        raise HTTPException(status_code=404, detail="Font not found")
+    with open(font_path, "rb") as f:
+        data = f.read()
+    return Response(
+        content=data,
+        media_type="font/woff",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
 
 @app.get("/healthz")
 async def healthz():
@@ -301,39 +307,6 @@ async def run_command_api(req: CommandRequest):
     )
 
 
-@app.get("/download/sandwich-cli.zip")
-async def download_cli_bundle():
-    """
-    Build a lightweight in-memory ZIP archive containing the standalone zero-dependency
-    CLI toolkit so anyone on Windows, macOS, or Linux can unzip and run:
-        python3 sandwich.py <command>
-    """
-    repo_root = os.path.dirname(_THIS_DIR)
-    cli_files = [
-        ("sandwich/sandwich.py", os.path.join(repo_root, "sandwich.py")),
-        ("sandwich/readme.md", os.path.join(repo_root, "readme.md")),
-        ("sandwich/docs/howto.md", os.path.join(repo_root, "docs", "howto.md")),
-        ("sandwich/LICENSE", os.path.join(repo_root, "LICENSE")),
-        ("sandwich/src/core.py", os.path.join(_THIS_DIR, "core.py")),
-        ("sandwich/src/tritone_subs.py", os.path.join(_THIS_DIR, "tritone_subs.py")),
-        ("sandwich/src/generator.py", os.path.join(_THIS_DIR, "generator.py")),
-        ("sandwich/src/melody_parser.py", os.path.join(_THIS_DIR, "melody_parser.py")),
-        ("sandwich/src/section_grid.py", os.path.join(_THIS_DIR, "section_grid.py")),
-        ("sandwich/src/sandwich.py", os.path.join(_THIS_DIR, "sandwich.py")),
-    ]
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for arcname, full_path in cli_files:
-            if os.path.isfile(full_path):
-                zf.write(full_path, arcname=arcname)
-    buf.seek(0)
-    return Response(
-        content=buf.getvalue(),
-        media_type="application/zip",
-        headers={"Content-Disposition": 'attachment; filename="sandwich-cli.zip"'},
-    )
-
-
 # =============================================================================
 # Structured Domain API Endpoints
 # =============================================================================
@@ -370,44 +343,6 @@ async def api_modulate(req: ModulateRequest):
         if req.all_24:
             payload["all_24_ranking"] = rank_all_modulations(k1)
         return payload
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.post("/api/cycle")
-async def api_cycle(req: CycleRequest):
-    try:
-        picardy_indices: set[int] = set()
-        if req.preset == "kapustin":
-            key_list = list(KAPUSTIN_OP82_KEYS)
-            picardy_indices = set(KAPUSTIN_OP82_PICARDY_INDICES)
-            title = "Kapustin Op. 82 (24 Preludes & Fugues)"
-        elif req.preset == "shostakovich":
-            key_list = list(SHOSTAKOVICH_OP87_KEYS)
-            title = "Shostakovich Op. 87 (24 Preludes & Fugues)"
-        elif req.keys:
-            key_list = [k.strip() for k in req.keys.split(",") if k.strip()]
-            title = f"Custom Sequence ({len(key_list)} keys)"
-        else:
-            key_list = list(KAPUSTIN_OP82_KEYS)
-            picardy_indices = set(KAPUSTIN_OP82_PICARDY_INDICES)
-            title = "Kapustin Op. 82 (24 Preludes & Fugues)"
-
-        if req.picardy_at and req.picardy_at.strip():
-            picardy_indices = set()
-            for tok in req.picardy_at.split(","):
-                tok = tok.strip()
-                if tok:
-                    idx1 = int(tok)
-                    if idx1 < 1 or idx1 >= len(key_list):
-                        raise ValueError(f"Picardy index out of range: {idx1}")
-                    picardy_indices.add(idx1 - 1)
-
-        data = analyze_key_sequence(key_list, picardy_indices=picardy_indices, group_size=req.group_size)
-        for tr in data["transitions"]:
-            if tr.get("dim7_pivot"):
-                tr["dim7_pivot"] = {**tr["dim7_pivot"], "pcs": sorted(tr["dim7_pivot"]["pcs"])}
-        return {"title": title, **data}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -455,8 +390,6 @@ async def api_harmonize(req: HarmonizeRequest):
     try:
         if req.voicing not in (None, "", "closed", "drop2", "drop3", "smooth"):
             raise ValueError(f"Invalid voicing style: {req.voicing!r}")
-        if req.rhythm not in ("auto", "note", "beat", "half", "bar"):
-            raise ValueError(f"Invalid harmonic rhythm: {req.rhythm!r}")
         fmt = req.format if req.format in ("text", "lilypond", "musicxml") else "text"
         notes = melody_parser.load_melody(req.input, fmt=fmt, allow_files=False)
         if not notes:
@@ -465,13 +398,11 @@ async def api_harmonize(req: HarmonizeRequest):
         events = harmonize(
             notes,
             voicing_style=voicing,
-            harmonic_rhythm=req.rhythm,
             include_sevenths=req.sevenths,
             key=req.key or None,
         )
         return {
             "key": events[0]["key"] if events else "unknown",
-            "harmonic_rhythm": req.rhythm,
             "voicing": voicing,
             "events": [{**e, "pcs": sorted(e["pcs"])} for e in events],
         }
@@ -553,8 +484,6 @@ async def api_generate(req: GenerateRequest):
     try:
         if req.voicing not in (None, "", "closed", "drop2", "drop3", "smooth"):
             raise ValueError(f"Invalid voicing style: {req.voicing!r}")
-        if req.rhythm not in (None, "") and req.rhythm not in RHYTHMS:
-            raise ValueError(f"Invalid rhythm pattern: {req.rhythm!r}")
         vamp_pcs = parse_vamp(req.vamp)
         raw_tokens = [t for t in req.vamp.replace("|", " ").replace(",", " ").split() if t.strip()]
         pref = detect_enharmonic_preference(raw_tokens)
@@ -562,7 +491,6 @@ async def api_generate(req: GenerateRequest):
         song = generate_song(vamp_pcs, req.form, seed=req.seed)
 
         voicing_style = req.voicing or None
-        rhythm_name = req.rhythm or None
         prev_voicing: list[int] = []
         sections = []
         for entry in song:
@@ -584,7 +512,6 @@ async def api_generate(req: GenerateRequest):
                     "pcs": sorted(chord_pcs),
                     "voicing": v,
                     "voicing_name": name_voicing(v, prefer_sharps=prefer_sharps) if v else None,
-                    "rhythm": RHYTHMS[rhythm_name] if rhythm_name else None,
                 })
             sections.append({"section": entry["section"], "rules": entry["rules"], "bars": bars})
         return {"form": req.form.upper(), "sections": sections}

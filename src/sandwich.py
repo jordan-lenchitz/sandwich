@@ -22,13 +22,9 @@ import melody_parser
 import section_grid
 import tritone_subs
 from core import (
-    KAPUSTIN_OP82_KEYS,
-    KAPUSTIN_OP82_PICARDY_INDICES,
-    RHYTHMS,
-    SHOSTAKOVICH_OP87_KEYS,
-    analyze_key_sequence,
     detect_enharmonic_preference,
     detect_key,
+    format_table,
     generate_voicing,
     harmonize,
     identify_chord,
@@ -50,7 +46,7 @@ from generator import generate_song
 
 ALLOWED_SUBCOMMANDS = (
     "parse", "grid", "subs", "key", "harmonize",
-    "generate", "negative", "modulate", "cycle",
+    "generate", "negative", "modulate",
 )
 MAX_COMMAND_LENGTH = 2000
 MAX_COMMAND_TOKENS = 256
@@ -105,12 +101,6 @@ def build_parser() -> argparse.ArgumentParser:
     harm_parser.add_argument("input", help="File path or quoted text")
     harm_parser.add_argument("--format", choices=["text", "midi", "lilypond", "musicxml"], default=None)
     harm_parser.add_argument("--voicing", choices=["closed", "drop2", "drop3", "smooth"], help="Voicing style")
-    harm_parser.add_argument(
-        "--rhythm",
-        choices=["auto", "note", "beat", "half", "bar"],
-        default="auto",
-        help="Harmonic rhythm granularity (default: auto)",
-    )
     harm_parser.add_argument("--sevenths", action="store_true", help="Use diatonic 7th chords")
     harm_parser.add_argument("--key", default=None, help="Override key detection (e.g. 'C major', 'a minor')")
     harm_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
@@ -120,7 +110,6 @@ def build_parser() -> argparse.ArgumentParser:
     gen_parser.add_argument("vamp", help="Vamp chords (separated by | or ,)")
     gen_parser.add_argument("--form", default="ABAB", help="Song form (e.g. ABACADA)")
     gen_parser.add_argument("--voicing", choices=["closed", "drop2", "drop3", "smooth"], help="Voicing style")
-    gen_parser.add_argument("--rhythm", choices=["four-on-the-floor", "bossa", "swing", "waltz"], help="Rhythmic pattern")
     gen_parser.add_argument("--seed", type=int, default=None, help="Optional random seed for reproducible output")
     gen_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
@@ -138,17 +127,6 @@ def build_parser() -> argparse.ArgumentParser:
     mod_parser.add_argument("--harmonic-minor", action="store_true", help="Include harmonic-minor leading tone (#7)")
     mod_parser.add_argument("--all-24", action="store_true", help="Include exhaustive 24-key smoothness ranking")
     mod_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
-
-    # Cycle subcommand (multi-key functional voice-leading & 4-piece groups, per Lenchitz 2017)
-    cyc_parser = subparsers.add_parser(
-        "cycle",
-        help="Analyze a multi-key cycle (Kapustin Op. 82, Shostakovich Op. 87, or custom sequence)",
-    )
-    cyc_parser.add_argument("--preset", choices=["kapustin", "shostakovich"], default=None)
-    cyc_parser.add_argument("--keys", default=None, help="Comma-separated key sequence (e.g. 'C major, g# minor, F major, c# minor')")
-    cyc_parser.add_argument("--picardy-at", default="", help="Comma-separated 1-based indices with Picardy thirds (e.g. '4,8,16')")
-    cyc_parser.add_argument("--group-size", type=int, default=4, help="Group size for shared-pitch trajectory analysis (default 4)")
-    cyc_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     return parser
 
@@ -188,12 +166,13 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
             if getattr(args, "as_json", False):
                 print(json.dumps({"pitches": pcs, "candidates": results[:12]}, indent=2))
                 return 0
-            print("# Key Detection Results")
-            print("| Key/Scale | Score | Correlation | In-Scale Fit |")
-            print("|---|---|---|---|")
-            for r in results[:10]:
-                fit_pct = f"{r['in_scale_ratio'] * 100:.0f}%"
-                print(f"| {r['name']} | {r['score']:.3f} | {r['correlation']:+.2f} | {fit_pct} |")
+            print("Key Detection Results")
+            print()
+            rows = [
+                [r["name"], f"{r['score']:.3f}", f"{r['correlation']:+.2f}", f"{r['in_scale_ratio'] * 100:.0f}%"]
+                for r in results[:10]
+            ]
+            print(format_table(["Key/Scale", "Score", "Correlation", "In-Scale Fit"], rows, right_align={1, 2, 3}))
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
@@ -207,7 +186,6 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
             results = harmonize(
                 notes,
                 voicing_style=args.voicing,
-                harmonic_rhythm=getattr(args, "rhythm", "auto"),
                 include_sevenths=getattr(args, "sevenths", False),
                 key=getattr(args, "key", None),
             )
@@ -220,27 +198,28 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
             print(json.dumps({
                 "key": results[0].get("key", "unknown") if results else "unknown",
                 "voicing_style": args.voicing,
-                "harmonic_rhythm": getattr(args, "rhythm", "auto"),
                 "events": serializable,
             }, indent=2))
             return 0
 
         detected_key = results[0].get("key", "unknown") if results else "unknown"
-        print("# Suggested Harmonization")
-        print(f"Key: {detected_key} | Harmonic Rhythm: {getattr(args, 'rhythm', 'auto')}")
+        print("Suggested Harmonization")
+        print(f"Key: {detected_key}")
         if args.voicing:
             print(f"Voicing Style: {args.voicing}")
             print()
-            print("| Start | Note | Chord | Roman | Voicing |")
-            print("|---|---|---|---|---|")
-            for r in results:
-                print(f"| {r['start']:.2f} | {r['melody_note']} | {r['chord']} | {r['roman']} | {r['voicing_name']} |")
+            rows = [
+                [f"{r['start']:.2f}", r["melody_note"], r["chord"], r["roman"], r["voicing_name"]]
+                for r in results
+            ]
+            print(format_table(["Start", "Note", "Chord", "Roman", "Voicing"], rows, right_align={0}))
         else:
             print()
-            print("| Start | Note | Chord | Roman |")
-            print("|---|---|---|---|")
-            for r in results:
-                print(f"| {r['start']:.2f} | {r['melody_note']} | {r['chord']} | {r['roman']} |")
+            rows = [
+                [f"{r['start']:.2f}", r["melody_note"], r["chord"], r["roman"]]
+                for r in results
+            ]
+            print(format_table(["Start", "Note", "Chord", "Roman"], rows, right_align={0}))
         return 0
 
     elif args.command == "generate":
@@ -273,7 +252,6 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
                             "pcs": sorted(chord_pcs),
                             "voicing": voicing,
                             "voicing_name": name_voicing(voicing, prefer_sharps=prefer_sharps) if voicing else None,
-                            "rhythm": RHYTHMS[args.rhythm] if args.rhythm else None,
                         })
                     out_sections.append({
                         "section": entry["section"],
@@ -283,33 +261,24 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
                 print(json.dumps({
                     "form": args.form.upper(),
                     "voicing": args.voicing,
-                    "rhythm": args.rhythm,
                     "seed": args.seed,
                     "sections": out_sections,
                 }, indent=2))
                 return 0
 
-            print(f"# Generated Song: {args.form.upper()}")
+            print(f"Generated Song: {args.form.upper()}")
             if args.voicing:
                 print(f"Voicing Style: {args.voicing}")
-            if args.rhythm:
-                print(f"Rhythmic Pattern: {args.rhythm}")
             print()
 
             prev_voicing = []
             for entry in song:
-                print(f"## Section {entry['section']}")
-                print(f"Applied Rules: {', '.join(entry['rules'])}")
-
+                print(f"Section {entry['section']} ({', '.join(entry['rules'])})")
                 cols = ["Bar", "Chord", "Pitches"]
                 if args.voicing:
                     cols.append("Voicing")
-                if args.rhythm:
-                    cols.append("Rhythm (Offsets)")
 
-                print(f"| {' | '.join(cols)} |")
-                print(f"| {' | '.join(['---'] * len(cols))} |")
-
+                rows = []
                 for i, chord_pcs in enumerate(entry["vamp"]):
                     info = identify_chord(chord_pcs, prefer_sharps=prefer_sharps)
                     pitches_str = info.get("spelling") or name_pitch_set(chord_pcs, prefer_sharps=prefer_sharps)
@@ -326,11 +295,9 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
                         prev_voicing = voicing
                         row.append(name_voicing(voicing, prefer_sharps=prefer_sharps))
 
-                    if args.rhythm:
-                        pattern = RHYTHMS[args.rhythm]
-                        row.append(", ".join(str(p[0]) for p in pattern))
+                    rows.append(row)
 
-                    print(f"| {' | '.join(row)} |")
+                print(format_table(cols, rows, right_align={0}))
                 print()
         except Exception as e:
             print(f"error: {e}", file=sys.stderr)
@@ -408,7 +375,7 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
                 }, indent=2))
                 return 0
 
-            print(f"# Negative Harmony (Key: {key_info['name']}, axis: {axis_low} | {axis_high})")
+            print(f"Negative Harmony (Key: {key_info['name']}, axis: {axis_low} | {axis_high})")
             orig_suffix = f" ({orig_label})" if orig_label else f" ({len(unique_orig)}-note collection)"
             neg_suffix = f" ({neg_label})" if neg_label else f" ({len(unique_neg)}-note collection)"
             print(f"Original: {' '.join(orig_tokens)}{orig_suffix}")
@@ -439,7 +406,7 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
                 return 0
 
             e_sharps = key_prefers_sharps(k2["root"], k2["scale"], k2.get("root_name"))
-            print(f"# Modulation: {k1['name']} -> {k2['name']}")
+            print(f"Modulation: {k1['name']} -> {k2['name']}")
             print(f"Voice-Leading Profile: {mod_results['smoothness']}")
             meta_parts = [f"Smoothness Index: {mod_results['smoothness_score']:.2f}"]
             if mod_results.get("fifths"):
@@ -452,141 +419,76 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
             print(f"Metrics: {' | '.join(meta_parts)}")
             print()
 
-            print("## Pivot Chords")
+            print("Pivot Chords")
             if mod_results["pivots"]:
-                print("| Chord | Function in Start Key | Function in Target Key |")
-                print("|---|---|---|")
-                for p in mod_results["pivots"]:
-                    print(f"| {p['name']} | {p['roman_start']} | {p['roman_end']} |")
+                pivot_rows = [[p["name"], p["roman_start"], p["roman_end"]] for p in mod_results["pivots"]]
+                print(format_table(["Chord", "Function in Start Key", "Function in Target Key"], pivot_rows))
             else:
                 print("No direct diatonic pivot chords found.")
 
             print()
-            print("## Dominant, Tritone-Sub & Enharmonic Approaches")
+            print("Dominant, Tritone-Sub & Enharmonic Approaches")
             v7 = mod_results["target_v7"]
             tt = mod_results["tritone_sub_v7"]
             v7_pitches = v7.get("spelling") or name_pitch_set(v7["pcs"], prefer_sharps=e_sharps)
             tt_pitches = tt.get("spelling") or name_pitch_set(tt["pcs"], prefer_sharps=False)
-            print(f"- Secondary Dominant (V7): {v7['name']} ({v7_pitches})")
-            print(f"- Tritone Substitution (bII7): {tt['name']} ({tt_pitches})")
+            print(f"  Secondary Dominant (V7): {v7['name']} ({v7_pitches})")
+            print(f"  Tritone Substitution (bII7): {tt['name']} ({tt_pitches})")
             if mod_results.get("dim7_pivot"):
                 dp = mod_results["dim7_pivot"]
                 print(
-                    f"- Enharmonic vii°7 Pivot: {dp['start_name']} ({dp['start_spelling']}) "
+                    f"  Enharmonic vii°7 Pivot: {dp['start_name']} ({dp['start_spelling']}) "
                     f"== {dp['end_name']} ({dp['end_spelling']})"
                 )
             if mod_results.get("shared_tritones"):
                 tt_str = ", ".join(f"{a} / {b}" for a, b in mod_results["shared_tritones"])
-                print(f"- Shared Common-Tone Tritone Axis: {tt_str}")
+                print(f"  Shared Common-Tone Tritone Axis: {tt_str}")
 
             if mod_results.get("common_tones") or mod_results.get("extra_common_tones"):
                 print()
-                print("## Common-Tone Functional Voice-Leading")
-                print("| Pitch | Degree (Start -> Target) | Function (Start) | Function (Target) | Shift |")
-                print("|---|---|---|---|---|")
-                for ct in mod_results["common_tones"]:
-                    deg_str = f"^{ct['degree_start']} -> ^{ct['degree_end']}"
-                    print(f"| {ct['pitch']} | {deg_str} | {ct['func_start']} | {ct['func_end']} | {ct['shift']} |")
+                print("Common-Tone Functional Voice-Leading")
+                ct_rows = [
+                    [
+                        ct["pitch"],
+                        f"^{ct['degree_start']} -> ^{ct['degree_end']}",
+                        ct["func_start"],
+                        ct["func_end"],
+                        ct["shift"],
+                    ]
+                    for ct in mod_results["common_tones"]
+                ]
                 for ect in mod_results.get("extra_common_tones", []):
-                    deg_str = f"^{ect['degree_start']} -> ^{ect['degree_end']}"
-                    print(f"| {ect['pitch']} ({ect['source']}) | {deg_str} | {ect['func_start']} | {ect['func_end']} | {ect['shift']} |")
+                    ct_rows.append([
+                        f"{ect['pitch']} ({ect['source']})",
+                        f"^{ect['degree_start']} -> ^{ect['degree_end']}",
+                        ect["func_start"],
+                        ect["func_end"],
+                        ect["shift"],
+                    ])
+                print(format_table(["Pitch", "Degree", "Function (Start)", "Function (Target)", "Shift"], ct_rows))
 
             if all24 is not None:
                 print()
-                print(f"## All 24 Major/Minor Targets from {k1['name']} (Least -> Most Smooth)")
-                print("| Rank | Target Key | Common Tones | Preserved | Sec. Overlap | PLR | Fifths | Score |")
-                print("|---|---|---|---|---|---|---|---|")
+                print(f"All 24 Major/Minor Targets from {k1['name']} (Least -> Most Smooth)")
+                rank_rows = []
                 for rank_idx, rank_row in enumerate(all24, start=1):
                     f_str = f"{rank_row['fifths_delta']:+d}" if rank_row["fifths_delta"] is not None else "-"
-                    print(
-                        f"| {rank_idx} | {rank_row['target']} | {rank_row['common_tones']} | "
-                        f"{rank_row['primary_preserved']} | {rank_row['secondary_overlap']} | "
-                        f"{rank_row['plr_word']} | {f_str} | {rank_row['smoothness_score']:.2f} |"
-                    )
+                    rank_rows.append([
+                        str(rank_idx),
+                        rank_row["target"],
+                        str(rank_row["common_tones"]),
+                        str(rank_row["primary_preserved"]),
+                        str(rank_row["secondary_overlap"]),
+                        rank_row["plr_word"],
+                        f_str,
+                        f"{rank_row['smoothness_score']:.2f}",
+                    ])
+                print(format_table(
+                    ["Rank", "Target Key", "Common", "Preserved", "Sec. Overlap", "PLR", "Fifths", "Score"],
+                    rank_rows,
+                    right_align={0, 2, 3, 4, 6, 7},
+                ))
 
-        except Exception as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 2
-        return 0
-
-    elif args.command == "cycle":
-        try:
-            preset = getattr(args, "preset", None)
-            keys_arg = getattr(args, "keys", None)
-            picardy_arg = getattr(args, "picardy_at", "") or ""
-            group_size = getattr(args, "group_size", 4)
-            if group_size < 2 or group_size > 12:
-                raise ValueError("--group-size must be between 2 and 12")
-
-            picardy_indices: set[int] = set()
-            if preset == "kapustin":
-                key_list = list(KAPUSTIN_OP82_KEYS)
-                picardy_indices = set(KAPUSTIN_OP82_PICARDY_INDICES)
-                title = "Kapustin Op. 82 (24 Preludes and Fugues)"
-            elif preset == "shostakovich":
-                key_list = list(SHOSTAKOVICH_OP87_KEYS)
-                title = "Shostakovich Op. 87 (24 Preludes and Fugues)"
-            elif keys_arg:
-                key_list = [k.strip() for k in keys_arg.split(",") if k.strip()]
-                title = f"Custom Key Sequence ({len(key_list)} keys)"
-            else:
-                key_list = list(KAPUSTIN_OP82_KEYS)
-                picardy_indices = set(KAPUSTIN_OP82_PICARDY_INDICES)
-                title = "Kapustin Op. 82 (24 Preludes and Fugues)"
-
-            if picardy_arg.strip():
-                picardy_indices = set()
-                for tok in picardy_arg.split(","):
-                    tok = tok.strip()
-                    if tok:
-                        idx1 = int(tok)
-                        if idx1 < 1 or idx1 >= len(key_list):
-                            raise ValueError(f"Picardy index out of range: {idx1}")
-                        picardy_indices.add(idx1 - 1)
-
-            analysis = analyze_key_sequence(key_list, picardy_indices=picardy_indices, group_size=group_size)
-
-            if getattr(args, "as_json", False):
-                print(json.dumps({"title": title, **analysis}, indent=2, default=lambda x: sorted(x) if isinstance(x, set) else str(x)))
-                return 0
-
-            print(f"# Key Cycle Analysis: {title}")
-            plr_summary = ", ".join(f"{w}: {cnt}" for w, cnt in sorted(analysis["plr_counts"].items()))
-            print(
-                f"Transitions: {analysis['transition_count']} | "
-                f"Avg Common Tones: {analysis['avg_common_tones']:.2f} | "
-                f"Avg Smoothness: {analysis['avg_smoothness']:.2f} | "
-                f"PLR Counts: {plr_summary}"
-            )
-            print()
-            print("## Adjacent Transitions")
-            print("| # | From | To | PLR | Fifths | Common Tones | Shifts | Smoothness |")
-            print("|---|---|---|---|---|---|---|---|")
-            for tr in analysis["transitions"]:
-                shifts = ", ".join(f"{ct['pitch']} ({ct['shift']})" for ct in tr["common_tones"])
-                if tr["picardy"]:
-                    shifts += " [+Picardy]"
-                f_str = f"{tr['fifths_delta']:+d}" if tr["fifths_delta"] is not None else "-"
-                print(
-                    f"| {tr['index']} | {tr['from']} | {tr['to']} | {tr['plr_word']} | "
-                    f"{f_str} | {tr['common_tone_count']} | {shifts} | {tr['smoothness_score']:.2f} |"
-                )
-
-            if analysis["groups"]:
-                print()
-                print(f"## Groups of {group_size}: Shared-Pitch Functional Trajectories")
-                print("| Group | Keys | Shared Pitch | Degree Path | Function Path |")
-                print("|---|---|---|---|---|")
-                for grp in analysis["groups"]:
-                    keys_str = ", ".join(grp["keys"])
-                    if grp["shared_trajectories"]:
-                        for traj in grp["shared_trajectories"]:
-                            print(
-                                f"| {grp['group_index']} (#{grp['range']}) | {keys_str} | "
-                                f"{traj['pitch']} | {traj['degree_path']} | {traj['function_path']} |"
-                            )
-                    else:
-                        print(f"| {grp['group_index']} (#{grp['range']}) | {keys_str} | (none) | - | - |")
         except Exception as e:
             print(f"error: {e}", file=sys.stderr)
             return 2

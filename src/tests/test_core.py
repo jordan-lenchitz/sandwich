@@ -1,10 +1,6 @@
 import asyncio
-import io
-import json
 import os
 import re
-import subprocess
-import sys
 import tempfile
 import unittest
 import zipfile
@@ -12,14 +8,11 @@ import zipfile
 from fastapi.testclient import TestClient
 
 from core import (
-    KAPUSTIN_OP82_KEYS,
-    KAPUSTIN_OP82_PICARDY_INDICES,
-    SHOSTAKOVICH_OP87_KEYS,
-    analyze_key_sequence,
     apply_plr,
     classify_plr_transformation,
     detect_key,
     format_duration,
+    format_table,
     generate_voicing,
     get_spelled_pitch,
     harmonize,
@@ -39,7 +32,6 @@ from generator import (
     RULES,
     generate_song,
     rule_harmonic_extensions,
-    rule_kapustin_shift,
     rule_modal_mixture,
     rule_relative_key,
     rule_tritone_subs,
@@ -184,8 +176,21 @@ class TestCore(unittest.TestCase):
         d_c_gsm = key_signature_delta(0, "major", 8, "natural_minor", "c", "g#")
         self.assertEqual(d_c_gsm["minimal_delta"], 5)
 
-    def test_lenchitz_2017_paper_examples_and_cycles(self):
-        # Example 1: Shostakovich C major -> a minor (7 common tones, modal relabeling)
+    def test_format_table_alignment(self):
+        tbl = format_table(
+            ["Key/Scale", "Score", "Fit"],
+            [["a melodic_minor", "1.058", "100%"], ["a major", "0.910", "86%"]],
+            right_align={1, 2},
+        )
+        lines = tbl.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[0], "Key/Scale        Score   Fit")
+        self.assertEqual(lines[1], "---------------  -----  ----")
+        self.assertEqual(lines[2], "a melodic_minor  1.058  100%")
+        self.assertEqual(lines[3], "a major          0.910   86%")
+
+    def test_modulation_voice_leading_and_all_24(self):
+        # Relative keys: C major -> a minor (7 common tones, modal relabeling)
         k_c = parse_key_string("C major")
         k_am = parse_key_string("a minor")
         ex1 = suggest_modulation(k_c, k_am)
@@ -195,7 +200,7 @@ class TestCore(unittest.TestCase):
         self.assertEqual(ex1["secondary_overlap"], 2)
         self.assertEqual(ex1["plr"]["word"], "R")
 
-        # Example 4: Kapustin Op. 82 No. 1 -> No. 2 (C major -> g# minor, PLP)
+        # Minimally smooth hexatonic pole: C major -> g# minor (PLP)
         k_gsm = parse_key_string("g# minor")
         ex4 = suggest_modulation(k_c, k_gsm)
         self.assertEqual(ex4["common_tone_count"], 2)
@@ -206,59 +211,32 @@ class TestCore(unittest.TestCase):
         self.assertEqual(ex4["plr"]["word"], "PLP")
         self.assertIn("minimally smooth", ex4["smoothness"])
 
-        # Exhaustive 24-key comparison (p. 6 fn.): exactly 6 keys have 2 common tones
+        # Exhaustive 24-key comparison: exactly 6 keys have 2 common tones
         all24 = rank_all_modulations(k_c)
         self.assertEqual(len(all24), 24)
         two_ct = [r for r in all24 if r["common_tones"] == 2]
         self.assertEqual(len(two_ct), 6)
 
-        # Example 5: Kapustin Op. 82 No. 22 -> No. 23 (bb minor -> G major, PRP)
+        # Tritone-axis exchange: bb minor -> G major (PRP)
         k_bbm = parse_key_string("bb minor")
         k_gmaj = parse_key_string("G major")
         ex5 = suggest_modulation(k_bbm, k_gmaj, include_harmonic_minor=True)
         self.assertEqual(ex5["common_tone_count"], 2)
         self.assertEqual(ex5["plr"]["word"], "PRP")
-        # Dual enharmonic spelling Gb -> F#
         pitches5 = {ct["pitch"] for ct in ex5["common_tones"]}
         self.assertIn("Gb -> F#", pitches5)
         self.assertIn("C", pitches5)
-        # Enharmonic vii°7 pivot A-C-Eb-Gb == F#-A-C-Eb
         self.assertIsNotNone(ex5["dim7_pivot"])
         self.assertEqual(ex5["dim7_pivot"]["pcs"], {9, 0, 3, 6})
-        # Shared tritone axis
         self.assertEqual(len(ex5["shared_tritones"]), 1)
 
-        # Example 6: Kapustin Op. 82 No. 16 -> No. 17 (g minor w/ Picardy third -> E major)
+        # Picardy third + harmonic minor leading tone bridging: g minor -> E major
         k_gm = parse_key_string("g minor")
         k_emaj = parse_key_string("E major")
         ex6 = suggest_modulation(k_gm, k_emaj, picardy_third=True, include_harmonic_minor=True)
         extra_pitches = {x["pitch"] for x in ex6["extra_common_tones"]}
-        self.assertIn("B", extra_pitches)   # Picardy third
-        self.assertIn("F#", extra_pitches)  # Harmonic minor leading tone
-
-        # Full Kapustin Op. 82 24-key cycle & all 6 four-piece groups (pp. 12-13)
-        kap_cycle = analyze_key_sequence(
-            list(KAPUSTIN_OP82_KEYS),
-            picardy_indices=set(KAPUSTIN_OP82_PICARDY_INDICES),
-            group_size=4,
-        )
-        self.assertEqual(kap_cycle["transition_count"], 23)
-        self.assertEqual(kap_cycle["plr_counts"], {"PLP": 12, "PRP": 11})
-        self.assertEqual(len(kap_cycle["groups"]), 6)
-        # Every 4-piece group shares one pitch tracing ^3 -> ^6 -> ^7 -> ^3 = T -> P -> D -> T
-        expected_pcs = [4, 2, 0, 10, 8, 6]  # E, D, C, Bb, G#/Ab, F#/Gb
-        for grp, exp_pc in zip(kap_cycle["groups"], expected_pcs, strict=True):
-            self.assertEqual(len(grp["shared_trajectories"]), 1)
-            traj = grp["shared_trajectories"][0]
-            self.assertEqual(traj["pc"], exp_pc)
-            self.assertEqual(traj["degrees"], [3, 6, 7, 3])
-            self.assertEqual(traj["function_path"], "T -> P -> D -> T")
-
-        # Shostakovich Op. 87 comparison: strictly much smoother than Kapustin
-        shost_cycle = analyze_key_sequence(list(SHOSTAKOVICH_OP87_KEYS), group_size=4)
-        self.assertGreater(shost_cycle["avg_common_tones"], 6.0)
-        self.assertLess(kap_cycle["avg_common_tones"], 2.1)
-        self.assertGreater(shost_cycle["avg_smoothness"], kap_cycle["avg_smoothness"] * 2)
+        self.assertIn("B", extra_pitches)
+        self.assertIn("F#", extra_pitches)
 
     def test_detect_key_krumhansl_robustness(self):
         # Basic triad
@@ -287,7 +265,7 @@ class TestCore(unittest.TestCase):
 
         # Sub-beat C major arpeggio should hold I instead of thrashing chords every eighth note
         arp = parse_text("c4e e4e g4e c5e")
-        arp_harm = harmonize(arp, harmonic_rhythm="auto")
+        arp_harm = harmonize(arp)
         self.assertEqual(arp_harm[0]["roman"], "I")
         self.assertEqual(arp_harm[1]["roman"], "I")
 
@@ -329,10 +307,6 @@ class TestCore(unittest.TestCase):
         dim_vamp = [{0, 4, 7}, {11, 2, 5, 8}]
         ts = rule_tritone_subs(dim_vamp)
         self.assertNotEqual(ts[1], {11, 2, 5, 8})
-
-        # Kapustin shift moves C major vamp into g# minor tonic
-        kap = rule_kapustin_shift(c_vamp)
-        self.assertEqual(infer_root(kap[0]), 8)  # G# / Ab
 
         # Reproducibility with seed & all rules preserve length
         vamp4 = [{0, 4, 7, 11}, {2, 5, 9, 0}, {7, 11, 2, 5}, {0, 4, 7, 11}]
@@ -411,8 +385,6 @@ class TestCore(unittest.TestCase):
             'generate "ab c eb g | ab c d f" --form ABA --seed 1',
             'negative "c4 e4 g4" --key "C major"',
             'modulate "C minor" "Eb major" --all-24',
-            'cycle --preset kapustin',
-            'cycle --preset shostakovich --json',
         ]:
             code, stdout, stderr = execute_command(cmd)
             self.assertEqual(code, 0, f"Command failed: {cmd} -> {stderr}")
@@ -444,7 +416,7 @@ class TestCore(unittest.TestCase):
             b_code, _, _ = execute_command(bad_cmd, allow_files=False)
             self.assertEqual(b_code, 2, f"Expected failure for: {bad_cmd}")
 
-    def test_web_app_endpoints_and_standalone_cli_zip(self):
+    def test_web_app_endpoints_and_button_ui(self):
         client = TestClient(app)
 
         # Health & security headers
@@ -456,7 +428,7 @@ class TestCore(unittest.TestCase):
         self.assertIn("default-src 'self'", r.headers["Content-Security-Policy"])
 
         # HTML page & XSS escaping
-        page = _render_page(command='key "c e g"', stdout="# Key\n", stderr="<script>alert(1)</script>")
+        page = _render_page(command='key "c e g"', stdout="Key Detection Results\n", stderr="<script>alert(1)</script>")
         self.assertNotIn("<script>alert(1)</script>", page)
         self.assertIn("&lt;script&gt;", page)
         html_out = render_markdown_to_html("# Heading\n| A | B |\n|---|---|\n| 1 | 2 |")
@@ -467,7 +439,6 @@ class TestCore(unittest.TestCase):
             client.post("/api/modulate", json={"from_key": "C major", "to_key": "g# minor", "all_24": True}).status_code,
             200,
         )
-        self.assertEqual(client.post("/api/cycle", json={"preset": "kapustin", "group_size": 4}).status_code, 200)
         self.assertEqual(client.post("/api/subs", json={"pitches": "g b d f", "target": "c"}).status_code, 200)
         self.assertEqual(client.post("/api/harmonize", json={"input": "c4q d4q e4q c4q", "voicing": "smooth"}).status_code, 200)
         self.assertEqual(client.post("/api/negative", json={"input": "c4 e4 g4 b4", "key": "C major"}).status_code, 200)
@@ -480,41 +451,38 @@ class TestCore(unittest.TestCase):
         self.assertEqual(client.post("/api/key", json={"pitches": "c d e f g a b"}).status_code, 200)
         self.assertEqual(client.post("/api/run", json={"command": 'key "c e g"'}).status_code, 200)
 
+        # Removed endpoints return 404
+        self.assertEqual(client.get("/download/sandwich-cli.zip").status_code, 404)
+        self.assertEqual(client.post("/api/cycle", json={"preset": "kapustin"}).status_code, 404)
+
         # Async handlers directly
         self.assertEqual(asyncio.run(healthz())["status"], "ok")
         self.assertIn("Key Detection Results", asyncio.run(get_index(cmd='key "c e g"')))
-        self.assertIn("tritone substitution", asyncio.run(run_command_form(command='subs "c e g bb"')))
+        self.assertIn("Tritone substitution", asyncio.run(run_command_form(command='subs "c e g bb"')))
         self.assertEqual(asyncio.run(run_command_api(CommandRequest(command='key "c d e f g a b"'))).status_code, 200)
 
-        # Standalone zero-dependency CLI ZIP bundle: unzip and run in a fresh subprocess!
-        z_resp = client.get("/download/sandwich-cli.zip")
-        self.assertEqual(z_resp.status_code, 200)
-        self.assertEqual(z_resp.headers["content-type"], "application/zip")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with zipfile.ZipFile(io.BytesIO(z_resp.content)) as zf:
-                names = set(zf.namelist())
-                self.assertIn("sandwich/docs/howto.md", names)
-                self.assertIn("sandwich/readme.md", names)
-                zf.extractall(tmpdir)
-            # Also verify docs/howto.md is exposed in the terminal page and /api/howto
-            idx_resp = client.get("/")
-            self.assertEqual(idx_resp.status_code, 200)
-            self.assertIn("docs/howto.md", idx_resp.text)
-            self.assertIn("$ sandwich.py", idx_resp.text)
-            howto_resp = client.get("/api/howto")
-            self.assertEqual(howto_resp.status_code, 200)
-            self.assertIn("sandwich howto", howto_resp.json()["howto"])
-            launcher = os.path.join(tmpdir, "sandwich", "sandwich.py")
-            self.assertTrue(os.path.isfile(launcher))
-            proc = subprocess.run(
-                [sys.executable, launcher, "modulate", "C major", "g# minor", "--json"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            parsed_json = json.loads(proc.stdout)
-            self.assertEqual(parsed_json["plr"]["word"], "PLP")
+        # Button-first web UI, embedded OpenDyslexic fonts, light/dark toggle, no CLI howto modal
+        idx_resp = client.get("/")
+        self.assertEqual(idx_resp.status_code, 200)
+        self.assertIn("what would you like to do?", idx_resp.text)
+        self.assertIn("dyslexia-friendly", idx_resp.text)
+        self.assertIn("source code / download sandwich (github)", idx_resp.text)
+        self.assertIn("back", idx_resp.text)
+        self.assertIn("surprise me", idx_resp.text)
+        self.assertIn("download json", idx_resp.text)
+        self.assertNotIn("howto-modal", idx_resp.text)
+        self.assertNotIn("docs/howto.md", idx_resp.text)
+
+        font_reg = client.get("/fonts/OpenDyslexic-Regular.woff")
+        self.assertEqual(font_reg.status_code, 200)
+        self.assertEqual(font_reg.headers["content-type"], "font/woff")
+        font_bold = client.get("/fonts/OpenDyslexic-Bold.woff")
+        self.assertEqual(font_bold.status_code, 200)
+        self.assertEqual(client.get("/fonts/nope.woff").status_code, 404)
+
+        howto_resp = client.get("/api/howto")
+        self.assertEqual(howto_resp.status_code, 200)
+        self.assertIn("sandwich howto", howto_resp.json()["howto"])
 
     def test_strict_no_audio_ever(self):
         """Rule #1: NO AUDIO EVER NO MATTER WHAT."""
@@ -567,6 +535,17 @@ class TestCore(unittest.TestCase):
             if doc_path.endswith("howto.md"):
                 self.assertNotIn("`", doc_txt, f"Found backtick in {doc_path}")
 
+        with open(os.path.join(repo_root, "readme.md"), "r", encoding="utf-8") as f:
+            readme_txt = f.read()
+        self.assertIn("## frequently asked question\n", readme_txt.lower())
+        self.assertNotIn("frequently asked questions", readme_txt.lower())
+        self.assertIn("https://imgs.xkcd.com/comics/sandwich.png", readme_txt)
+        self.assertIn("https://xkcd.com/149/", readme_txt)
+        # Strip markdown link/image URLs and ensure zero dashes/em-dashes in readme prose
+        readme_prose = re.sub(r"\([^)]*\)", "", readme_txt)
+        for dash_char in ("-", "–", "—"):
+            self.assertNotIn(dash_char, readme_prose, f"Found dash {dash_char!r} in readme.md prose")
+
         for cmd in [
             'parse "c4q d4e e4e"',
             'grid --length-sec 120 --tempo 80 --meter 4/4 --top ABACABA --sub "A=aaba,B=aabc,C=aabc"',
@@ -577,7 +556,6 @@ class TestCore(unittest.TestCase):
             'negative "c4 e4 g4 b4" --key "C major"',
             'modulate "C major" "g# minor" --all-24',
             'modulate "bb minor" "G major" --harmonic-minor',
-            'cycle --preset kapustin',
         ]:
             code, stdout, stderr = execute_command(cmd, allow_files=False)
             self.assertEqual(code, 0, stderr)

@@ -1,0 +1,40 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  tarball:
+    name: package sandwich-cli.tar.gz
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: build tarball
+        run: |
+          mkdir -p dist/sandwich/src dist/sandwich/docs
+          cp sandwich.py readme.md LICENSE dist/sandwich/
+          cp docs/howto.md dist/sandwich/docs/
+          cp src/core.py src/tritone_subs.py src/generator.py src/melody_parser.py src/section_grid.py src/sandwich.py dist/sandwich/src/
+          tar -czf sandwich-cli.tar.gz -C dist sandwich
+          tar -tzf sandwich-cli.tar.gz
+      - name: smoke test tarball
+        run: |
+          mkdir -p /tmp/tar-smoke
+          tar -xzf sandwich-cli.tar.gz -C /tmp/tar-smoke
+          python3 /tmp/tar-smoke/sandwich/sandwich.py subs "g b d f" --target c
+      - name: upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandwich-cli
+          path: sandwich-cli.tar.gz
+      - name: publish github release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: sandwich-cli.tar.gz

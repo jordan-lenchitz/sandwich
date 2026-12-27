@@ -5,11 +5,11 @@ Pure Python standard library implementation covering:
 - Pitch-class parsing, enharmonic spelling, and chord identification
 - Krumhansl-Schmuckler + modal key detection
 - Neo-Riemannian PLR group (all 24 elements) & Hook key-signature transformations
-- Functional voice-leading & modulation analysis (Lenchitz 2017, Kapustin Op. 82)
-- Multi-key sequence and 4-piece common-tone chain analysis
-- Viterbi dynamic-programming harmonization with harmonic rhythm & secondary dominants
+- Functional voice-leading & modulation analysis
+- Viterbi dynamic-programming harmonization with secondary dominants
 - Negative harmony reflection (pitch-class and continuous MIDI space)
 - Tertian voicing generation and counterpoint-aware voice-leading optimization
+- Fixed-width terminal table formatting
 """
 
 import math
@@ -271,35 +271,31 @@ for _root in range(12):
             _prior = 0.0
         _SCALE_TABLE.append((_root, _s_name, _s_pcs, _triad, _rot_z, _prior))
 
-# Rhythmic patterns: list of (offset, duration) in quarter notes
-RHYTHMS: dict[str, list[tuple[float, float]]] = {
-    "four-on-the-floor": [(0, 1), (1, 1), (2, 1), (3, 1)],
-    "bossa": [(0, 1.5), (1.5, 1.5), (3, 1)],
-    "swing": [(0, 1.5), (1.5, 0.5), (2, 1.5), (3.5, 0.5)],
-    "waltz": [(0, 1), (1, 1), (2, 1)],  # 3/4
-}
+def format_table(
+    headers: list[str],
+    rows: list[list[str]],
+    right_align: Optional[set[int]] = None,
+) -> str:
+    """Format a clean fixed-width terminal table with padded columns."""
+    right = right_align or set()
+    widths = [len(h) for h in headers]
+    str_rows = [[str(cell) for cell in row] for row in rows]
+    for row in str_rows:
+        for i, cell in enumerate(row):
+            if i < len(widths) and len(cell) > widths[i]:
+                widths[i] = len(cell)
 
-# Canonical key cycles from Lenchitz (2017):
-# Kapustin Op. 82 (Example 3, p. 6) and Shostakovich Op. 87 (p. 4)
-KAPUSTIN_OP82_KEYS: tuple[str, ...] = (
-    "C major", "g# minor", "F major", "c# minor",
-    "Bb major", "f# minor", "Eb major", "b minor",
-    "Ab major", "e minor", "Db major", "a minor",
-    "Gb major", "d minor", "B major", "g minor",
-    "E major", "c minor", "A major", "f minor",
-    "D major", "bb minor", "G major", "eb minor",
-)
-# Fugues 4 (c# m), 8 (b m), and 16 (g m) end with a Picardy third (0-indexed: 3, 7, 15)
-KAPUSTIN_OP82_PICARDY_INDICES: frozenset[int] = frozenset({3, 7, 15})
+    def _fmt_row(cells: list[str]) -> str:
+        parts = []
+        for i, cell in enumerate(cells):
+            w = widths[i]
+            parts.append(cell.rjust(w) if i in right else cell.ljust(w))
+        return "  ".join(parts).rstrip()
 
-SHOSTAKOVICH_OP87_KEYS: tuple[str, ...] = (
-    "C major", "a minor", "G major", "e minor",
-    "D major", "b minor", "A major", "f# minor",
-    "E major", "c# minor", "B major", "g# minor",
-    "Gb major", "eb minor", "Db major", "bb minor",
-    "Ab major", "f minor", "Eb major", "c minor",
-    "Bb major", "g minor", "F major", "d minor",
-)
+    lines = [_fmt_row(headers), "  ".join("-" * w for w in widths)]
+    for row in str_rows:
+        lines.append(_fmt_row(row))
+    return "\n".join(lines)
 
 
 def normalize_scale_name(scale: str) -> str:
@@ -1005,7 +1001,6 @@ def get_diatonic_chords(
 
 # =============================================================================
 # Functional Voice-Leading, Neo-Riemannian PLR Group, & Key-Signature Analysis
-# (Grounded in Lenchitz 2017: Kapustin Op. 82 & Shostakovich Op. 87)
 # =============================================================================
 
 # Harmonic function profiles per scale degree (0-indexed) from Lenchitz (2017), p. 5:
@@ -1161,8 +1156,8 @@ _PLR_NAMES: dict[str, str] = {
     "RP":   "chromatic mediant (VI / bIII)",
     "LR":   "dominant / +1 fifth",
     "RL":   "subdominant / -1 fifth",
-    "PLP":  "hexatonic pole (H; Kapustin Op. 82 M->m)",
-    "PRP":  "tritone-axis exchange (Kapustin Op. 82 m->M)",
+    "PLP":  "hexatonic pole (H)",
+    "PRP":  "tritone-axis exchange",
     "LPR":  "slide (S)",
     "RLP":  "nebenverwandt (N)",
     "LRL":  "stepwise chromatic exchange",
@@ -1640,98 +1635,6 @@ def rank_all_modulations(start_key: dict) -> list[dict]:
     )
 
 
-def analyze_key_sequence(
-    key_strings: list[str],
-    picardy_indices: Optional[set[int]] = None,
-    group_size: int = 4,
-) -> dict:
-    """
-    Analyze a sequence of keys (such as Kapustin Op. 82 or Shostakovich Op. 87):
-    - Every adjacent key transition (PLR word, Δ#, common tones, functional shifts, smoothness)
-    - Summary statistics (average common tones, average smoothness, PLR transition counts)
-    - Non-overlapping groups of `group_size` (default 4) showing global common pitch classes
-      and their functional trajectory across the group (e.g., ^3 -> ^6 -> ^7 -> ^3 = T -> P -> D -> T).
-    """
-    if len(key_strings) < 2:
-        raise ValueError("Key sequence must contain at least 2 keys")
-    if len(key_strings) > 64:
-        raise ValueError("Key sequence exceeds maximum length (64 keys)")
-
-    parsed = [parse_key_string(ks) for ks in key_strings]
-    picardy_set = set(picardy_indices or ())
-
-    transitions = []
-    plr_counts: dict[str, int] = {}
-    for i in range(len(parsed) - 1):
-        mod = suggest_modulation(
-            parsed[i],
-            parsed[i + 1],
-            picardy_third=(i in picardy_set),
-            include_harmonic_minor=(i in picardy_set),
-        )
-        word = mod["plr"]["word"] if mod["plr"] else "other"
-        plr_counts[word] = plr_counts.get(word, 0) + 1
-        transitions.append({
-            "index": i + 1,
-            "from": parsed[i]["name"],
-            "to": parsed[i + 1]["name"],
-            "picardy": i in picardy_set,
-            "plr_word": word,
-            "fifths_delta": mod["fifths"]["minimal_delta"] if mod["fifths"] else None,
-            "common_tone_count": mod["common_tone_count"],
-            "extra_common_tone_count": len(mod["extra_common_tones"]),
-            "primary_preserved": mod["primary_preserved"],
-            "secondary_overlap": mod["secondary_overlap"],
-            "smoothness_score": mod["smoothness_score"],
-            "exchange_type": mod["exchange_type"],
-            "common_tones": mod["common_tones"],
-            "extra_common_tones": mod["extra_common_tones"],
-            "dim7_pivot": mod["dim7_pivot"],
-        })
-
-    # Group analysis (groups of 4 in Kapustin Op. 82, pp. 12-13)
-    groups = []
-    if group_size >= 2 and len(parsed) >= group_size:
-        for start in range(0, len(parsed) - group_size + 1, group_size):
-            chunk = parsed[start:start + group_size]
-            fmaps = [get_pitch_function_map(k["root"], k["scale"], k.get("root_name")) for k in chunk]
-            shared = sorted(set.intersection(*(set(fm.keys()) for fm in fmaps)))
-            trajectories = []
-            for pc in shared:
-                degrees = [fm[pc]["degree"] for fm in fmaps]
-                funcs = [fm[pc]["detailed"] for fm in fmaps]
-                primaries = [fm[pc]["primary"] for fm in fmaps]
-                spellings = [format_pitch_display(fm[pc]["pitch"]) for fm in fmaps]
-                trajectories.append({
-                    "pc": pc,
-                    "pitch": spellings[0],
-                    "spellings": spellings,
-                    "degrees": degrees,
-                    "degree_path": " -> ".join(f"^{d}" for d in degrees),
-                    "functions": funcs,
-                    "function_path": " -> ".join(primaries),
-                })
-            groups.append({
-                "group_index": (start // group_size) + 1,
-                "range": f"{start + 1}-{start + group_size}",
-                "keys": [k["name"] for k in chunk],
-                "shared_trajectories": trajectories,
-            })
-
-    avg_ct = sum(t["common_tone_count"] for t in transitions) / len(transitions)
-    avg_smooth = sum(t["smoothness_score"] for t in transitions) / len(transitions)
-
-    return {
-        "keys": [k["name"] for k in parsed],
-        "transition_count": len(transitions),
-        "avg_common_tones": round(avg_ct, 3),
-        "avg_smoothness": round(avg_smooth, 4),
-        "plr_counts": plr_counts,
-        "transitions": transitions,
-        "groups": groups,
-    }
-
-
 # =============================================================================
 # Viterbi Dynamic-Programming Harmonization
 # =============================================================================
@@ -1841,15 +1744,13 @@ def _build_harmonization_palette(
 def harmonize(
     melody_notes: list[dict],
     voicing_style: Optional[str] = None,
-    harmonic_rhythm: str = "auto",
     include_sevenths: bool = False,
     key: Optional[str] = None,
 ) -> list[dict]:
     """
     Generate a globally optimal functional harmonization using Viterbi dynamic programming.
 
-    - Respects harmonic rhythm ('auto', 'note', 'beat', 'half', 'bar'): holds chords cleanly
-      across sub-beat arpeggios/runs while advancing at beat boundaries and cadences.
+    - Holds chords cleanly across sub-beat arpeggios/runs while advancing at beat boundaries and cadences.
     - Uses secondary dominants (V7/x) and modal mixture for chromatic melody notes.
     - Enforces functional syntax (T -> P -> D -> T), descending-5th root motion, and
       authentic cadences (V -> I / V -> i), while penalizing retrogressions (V -> IV, V -> ii).
@@ -1900,8 +1801,6 @@ def harmonize(
         note_candidates.append(cands)
 
     total_notes = len(melody_notes)
-    grid_map = {"beat": 1.0, "half": 2.0, "bar": 4.0}
-    grid_unit = grid_map.get(harmonic_rhythm)
 
     def emission_score(idx: int, c: dict) -> float:
         note = melody_notes[idx]
@@ -1973,28 +1872,17 @@ def harmonize(
         curr_start = float(curr_note.get("start", curr_idx))
         prev_dur = float(prev_note.get("duration", 1.0))
 
-        # Harmonic rhythm handling
-        if grid_unit is not None:
-            same_slot = int(prev_start // grid_unit) == int(curr_start // grid_unit)
-            if same_slot:
-                s += 4.0 if same_chord else -2.5
+        # Hold chords across sub-beat notes/arpeggios within the same beat;
+        # encourage harmonic change across beat boundaries
+        same_beat = int(prev_start // 1.0) == int(curr_start // 1.0)
+        is_subbeat = prev_dur < 1.0 and same_beat
+        if same_chord:
+            if is_subbeat:
+                s += 1.6  # Keep arpeggios/eighth-note figures on one clean harmony
             else:
-                s += -1.8 if same_chord else 0.4
-        elif harmonic_rhythm == "note":
-            if same_chord:
-                s -= 2.5
-        else:
-            # "auto": hold chords across sub-beat notes/arpeggios within the same beat;
-            # encourage harmonic change across beat boundaries
-            same_beat = int(prev_start // 1.0) == int(curr_start // 1.0)
-            is_subbeat = prev_dur < 1.0 and same_beat
-            if same_chord:
-                if is_subbeat:
-                    s += 1.6  # Keep arpeggios/eighth-note figures on one clean harmony
-                else:
-                    s -= 1.8  # Encourage harmonic movement on new beats
-            elif is_subbeat:
-                s -= 0.4
+                s -= 1.8  # Encourage harmonic movement on new beats
+        elif is_subbeat:
+            s -= 0.4
 
         if not same_chord:
             p_func = _chord_function_group(prev_c)
