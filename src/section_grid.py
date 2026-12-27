@@ -2,15 +2,19 @@
 """
 section_grid.py
 
-input length, tempo, meter, ostinato cycle length, and a recursive structure pattern
-output a bar grid with timestamps for every section node in the tree
+Input length, tempo, meter, ostinato cycle length, and a recursive structure pattern.
+Output a bar grid with timestamps for every section node in the tree, preserving
+identical shapes for repeated top-level section letters while balancing proportions
+across sections.
 """
 
 import argparse
-from dataclasses import dataclass, field
+import json
 import math
 import sys
+from dataclasses import dataclass, field
 from typing import Optional
+
 from core import format_duration as fmt_time
 
 GREEK_LOWER = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"]
@@ -47,7 +51,7 @@ def parse_meter(s: str) -> tuple[int, int]:
 
 
 def parse_kv_csv(s: str) -> dict[str, str]:
-    """parse 'A=aaba,B=aabc' into {'A': 'aaba', 'B': 'aabc'}."""
+    """Parse 'A=aaba,B=aabc' into {'A': 'aaba', 'B': 'aabc'}."""
     out: dict[str, str] = {}
     for chunk in s.split(","):
         chunk = chunk.strip()
@@ -61,7 +65,7 @@ def parse_kv_csv(s: str) -> dict[str, str]:
 
 
 def parse_subsub(s: str) -> dict[str, list[str]]:
-    """parse 'a=alpha beta,b=alpha beta gamma' into {'a': ['alpha','beta'], ...}"""
+    """Parse 'a=alpha beta,b=alpha beta gamma' into {'a': ['alpha','beta'], ...}."""
     out: dict[str, list[str]] = {}
     for chunk in s.split(","):
         chunk = chunk.strip()
@@ -80,10 +84,10 @@ def build_tree(
     subsubs: Optional[dict[str, list[str]]] = None,
     sub3s: Optional[dict[str, list[str]]] = None,
 ) -> Node:
-    """
-    build the recursive tree with bounded node/leaf counts.
-    """
+    """Build the recursive section tree with bounded node/leaf counts."""
     clean_top = [ch for ch in top if ch.strip()]
+    if not clean_top:
+        raise ValueError("top structure must contain at least one section letter")
     if len(clean_top) > MAX_TOP_SECTIONS:
         raise ValueError(f"top structure exceeds maximum length ({MAX_TOP_SECTIONS})")
 
@@ -95,6 +99,8 @@ def build_tree(
         sub_pattern = subs.get(upper) or subs.get(top_letter)
         if sub_pattern:
             for sub_letter in sub_pattern:
+                if not sub_letter.strip():
+                    continue
                 lower = sub_letter.lower()
                 sub_node = Node(label=lower, path=f"{node.path}.{lower}")
                 if subsubs and lower in subsubs:
@@ -137,8 +143,11 @@ def collect_leaves(node: Node) -> list[Node]:
 
 def assign_bars(root: Node, total_bars: int, ostinato_bars: int) -> tuple[int, int]:
     """
-    distribute total_bars among leaves while preserving identical leaf counts/durations
-    for identical top-level section letters.
+    Distribute total_bars among leaves while:
+    1. Preserving identical leaf counts and bar lengths for identical top-level section letters.
+    2. Scaling all section letters proportionally first (so rare sections like C don't absorb
+       all spare bars and explode relative to A/B).
+    3. Distributing any remaining cycles evenly across eligible letters to minimize |delta|.
     """
     if ostinato_bars <= 0 or ostinato_bars > MAX_OSTINATO_BARS:
         raise ValueError(f"ostinato_bars must be between 1 and {MAX_OSTINATO_BARS}")
@@ -157,38 +166,45 @@ def assign_bars(root: Node, total_bars: int, ostinato_bars: int) -> tuple[int, i
         if L in K_by_letter and K_by_letter[L] != len(leaves_here):
             raise ValueError(
                 f"shape mismatch: letter {L} has occurrences with different "
-                f"leaf counts ({K_by_letter[L]} vs {len(leaves_here)}). "
+                f"leaf counts ({K_by_letter[L]} vs {len(leaves_here)})."
             )
         K_by_letter[L] = len(leaves_here)
         occurrences_by_letter.setdefault(L, []).append(top_node)
     N_by_letter = {L: len(v) for L, v in occurrences_by_letter.items()}
 
-    cpl: dict[str, int] = {L: 1 for L in N_by_letter}
     weight: dict[str, int] = {L: N_by_letter[L] * K_by_letter[L] for L in N_by_letter}
-    min_cycles_needed = sum(weight[L] * cpl[L] for L in cpl)
+    min_cycles_needed = sum(weight.values())
 
-    # If the default/requested ostinato_bars is too large to fit min_cycles_needed into total_bars,
-    # step down ostinato_bars (e.g. 4 -> 2 -> 1) so the structure fits the requested length.
+    # Step down ostinato_bars (e.g. 4 -> 2 -> 1) if needed so the tree fits total_bars
     effective_ostinato = ostinato_bars
     while effective_ostinato > 1 and (total_bars // effective_ostinato) < min_cycles_needed:
         effective_ostinato -= 1
     total_cycles = total_bars // effective_ostinato
-    current = min_cycles_needed
 
-    sorted_letters = sorted(weight, key=lambda L: weight[L])
-    for L in sorted_letters:
-        if weight[L] > 0 and current + weight[L] <= total_cycles:
-            k = (total_cycles - current) // weight[L]
-            cpl[L] += k
-            current += k * weight[L]
+    # Step 1: Uniform proportional base scaling across ALL section letters
+    base_mult = max(1, total_cycles // min_cycles_needed) if min_cycles_needed > 0 else 1
+    cpl: dict[str, int] = {L: base_mult for L in N_by_letter}
+    current = base_mult * min_cycles_needed
+
+    # Step 2: Balanced round-robin distribution of remaining cycles.
+    # Prioritize letters with the lowest current cpl, breaking ties by largest fitting weight
+    # so we approach total_cycles tightly without blowing up any single rare section.
+    while True:
+        remaining = total_cycles - current
+        eligible = [L for L in weight if 0 < weight[L] <= remaining]
+        if not eligible:
+            break
+        # Pick the eligible letter with minimum cpl first, then largest weight
+        best_L = min(eligible, key=lambda L: (cpl[L], -weight[L], L))
+        cpl[best_L] += 1
+        current += weight[best_L]
 
     bar_cursor = 0
     for top_node in root.children:
         L = top_node.label
         leaves_here = collect_leaves(top_node)
         for leaf in leaves_here:
-            cycles = cpl[L]
-            bars = cycles * effective_ostinato
+            bars = cpl[L] * effective_ostinato
             leaf.start_bar = bar_cursor
             leaf.end_bar = bar_cursor + bars
             bar_cursor += bars
@@ -244,6 +260,76 @@ def render_leaves(root: Node, sec_per_bar: float) -> list[str]:
     return out
 
 
+def build_grid_data(
+    length_sec: float,
+    tempo: float,
+    meter: str,
+    top: str,
+    ostinato_bars: int = 4,
+    sub: str = "",
+    subsub: str = "",
+    sub3: str = "",
+) -> dict:
+    """Compute structured section grid data for both CLI and web visualization."""
+    if not math.isfinite(tempo) or not math.isfinite(length_sec):
+        raise ValueError("tempo and length-sec must be finite numbers")
+    if tempo <= 0 or tempo > MAX_TEMPO:
+        raise ValueError(f"tempo must be between 0 and {MAX_TEMPO:g}")
+    if length_sec <= 0 or length_sec > MAX_LENGTH_SEC:
+        raise ValueError(f"length-sec must be between 0 and {MAX_LENGTH_SEC:g}")
+    bps, denom = parse_meter(meter)
+    sec_per_bar = (60.0 / tempo) * bps * (4.0 / denom)
+    total_bars = round(length_sec / sec_per_bar)
+
+    subs = parse_kv_csv(sub) if sub else {}
+    subsubs = parse_subsub(subsub) if subsub else None
+    sub3s = parse_subsub(sub3) if sub3 else None
+
+    root = build_tree(top, subs, subsubs, sub3s)
+    actual_bars, bar_mismatch = assign_bars(root, total_bars, ostinato_bars)
+
+    def _node_dict(n: Node) -> dict:
+        return {
+            "label": n.label,
+            "path": n.path,
+            "start_bar": n.start_bar + 1,
+            "end_bar": n.end_bar,
+            "bar_count": n.end_bar - n.start_bar,
+            "start_sec": round(bar_to_seconds(n.start_bar, sec_per_bar), 3),
+            "end_sec": round(bar_to_seconds(n.end_bar, sec_per_bar), 3),
+            "start_time": fmt_time(bar_to_seconds(n.start_bar, sec_per_bar)),
+            "end_time": fmt_time(bar_to_seconds(n.end_bar, sec_per_bar)),
+            "children": [_node_dict(c) for c in n.children],
+        }
+
+    leaves = [
+        {
+            "path": n.path,
+            "label": n.label,
+            "top_section": n.path.split(".")[0],
+            "start_bar": n.start_bar + 1,
+            "end_bar": n.end_bar,
+            "bar_count": n.end_bar - n.start_bar,
+            "start_time": fmt_time(bar_to_seconds(n.start_bar, sec_per_bar)),
+            "end_time": fmt_time(bar_to_seconds(n.end_bar, sec_per_bar)),
+        }
+        for n in collect_leaves(root)
+        if n.label != "root"
+    ]
+
+    return {
+        "target_bars": total_bars,
+        "target_duration": fmt_time(length_sec),
+        "actual_bars": actual_bars,
+        "actual_duration": fmt_time(bar_to_seconds(actual_bars, sec_per_bar)),
+        "delta_bars": bar_mismatch,
+        "sec_per_bar": round(sec_per_bar, 4),
+        "top_sections": [_node_dict(c) for c in root.children],
+        "tree_lines": render_tree(root, sec_per_bar),
+        "leaves": leaves,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--length-sec", type=float, required=True)
@@ -254,44 +340,46 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sub", default="")
     ap.add_argument("--subsub", default="")
     ap.add_argument("--sub3", default="")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="emit JSON output")
     return ap
 
 
 def run_from_args(args: argparse.Namespace) -> int:
     try:
-        if not math.isfinite(args.tempo) or not math.isfinite(args.length_sec):
-            raise ValueError("tempo and length-sec must be finite numbers")
-        if args.tempo <= 0 or args.tempo > MAX_TEMPO:
-            raise ValueError(f"tempo must be between 0 and {MAX_TEMPO:g}")
-        if args.length_sec <= 0 or args.length_sec > MAX_LENGTH_SEC:
-            raise ValueError(f"length-sec must be between 0 and {MAX_LENGTH_SEC:g}")
-        bps, denom = parse_meter(args.meter)
-        # Account for denominator relative to quarter note (tempo in BPM = quarter notes per minute)
-        sec_per_bar = (60.0 / args.tempo) * bps * (4.0 / denom)
-        total_bars = round(args.length_sec / sec_per_bar)
-
-        subs = parse_kv_csv(args.sub) if args.sub else {}
-        subsubs = parse_subsub(args.subsub) if args.subsub else None
-        sub3s = parse_subsub(args.sub3) if args.sub3 else None
-
-        root = build_tree(args.top, subs, subsubs, sub3s)
-        actual_bars, bar_mismatch = assign_bars(root, total_bars, args.ostinato_bars)
+        data = build_grid_data(
+            length_sec=args.length_sec,
+            tempo=args.tempo,
+            meter=args.meter,
+            top=args.top,
+            ostinato_bars=args.ostinato_bars,
+            sub=args.sub,
+            subsub=args.subsub,
+            sub3=args.sub3,
+        )
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
-    actual_dur = fmt_time(bar_to_seconds(actual_bars, sec_per_bar))
-    target_dur = fmt_time(args.length_sec)
+    if getattr(args, "as_json", False):
+        print(json.dumps(data, indent=2))
+        return 0
+
     print("# section grid")
-    print(f"target bars: {total_bars} ({target_dur}) | actual bars: {actual_bars} ({actual_dur}) | delta: {bar_mismatch:+d} bars")
+    print(
+        f"target bars: {data['target_bars']} ({data['target_duration']}) | "
+        f"actual bars: {data['actual_bars']} ({data['actual_duration']}) | "
+        f"delta: {data['delta_bars']:+d} bars"
+    )
     print()
     print("## tree")
-    for line in render_tree(root, sec_per_bar):
+    for line in data["tree_lines"]:
         print(line)
     print()
     print("## leaf breakdown")
-    for line in render_leaves(root, sec_per_bar):
-        print(line)
+    print("| leaf path | bars | time |")
+    print("|---|---|---|")
+    for lf in data["leaves"]:
+        print(f"| {lf['path']} | {lf['start_bar']} to {lf['end_bar']} | {lf['start_time']} to {lf['end_time']} |")
     return 0
 
 

@@ -1,7 +1,10 @@
 .git
 __pycache__
+.venv
+.pytest_cache
+.mypy_cache
+.ruff_cache
 tests
 *.pdf
 .gitignore
 Dockerfile
-readme.md
