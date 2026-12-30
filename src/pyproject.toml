@@ -1,13 +1,13 @@
 [project]
 name = "sandwich"
 version = "3.0.0"
-description = "Pure-Python music theory toolkit for tritone substitutions, functional voice-leading, and recursive form"
-readme = "readme.md"
+description = "Pure-Python music theory toolkit for tritone substitutions, modulation, and recursive form"
+readme = "../docs/readme.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = { file = "../LICENSE" }
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["."]
 testpaths = ["src/tests"]
 addopts = "-v"
 
@@ -21,8 +21,8 @@ select = ["E", "F", "W", "B", "I"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
-"src/main.py" = ["E402"]
-"src/sandwich.py" = ["E402"]
+"**/main.py" = ["E402"]
+"**/sandwich.py" = ["E402"]
 
 [tool.mypy]
 python_version = "3.15"

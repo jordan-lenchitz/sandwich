@@ -20,6 +20,7 @@ from core import (
     infer_root,
     key_signature_delta,
     name_pitch,
+    name_voicing,
     negative_transform,
     negative_transform_midi,
     optimize_voice_leading,
@@ -94,6 +95,22 @@ class TestCore(unittest.TestCase):
         self.assertEqual(code2, 0)
         self.assertIn("7-note collection", stdout2)
 
+        # Parallel-mode & chord-aware spelling (no d#5 in Am7b5, no a#5 in Em7b5, clean c | c# axis in A minor)
+        code3, stdout3, _ = execute_command('negative "d4 f#4 a4 c5" --key "G major"')
+        self.assertEqual(code3, 0)
+        self.assertIn("axis: bb | b", stdout3)
+        self.assertIn("g5 eb5 c5 a4 (am7b5)", stdout3)
+
+        code4, stdout4, _ = execute_command('negative "e4 g#4 b4 d5" --key "A minor"')
+        self.assertEqual(code4, 0)
+        self.assertIn("axis: c | c#", stdout4)
+        self.assertIn("a5 f5 d5 b4 (bm7b5)", stdout4)
+
+        code5, stdout5, _ = execute_command('negative "c#4 e#4 g#4" --key "F# major"')
+        self.assertEqual(code5, 0)
+        self.assertIn("Original: c#4 e#4 g#4 (c#)", stdout5)
+        self.assertIn("f#5 d5 b4 (bm)", stdout5)
+
     def test_generate_voicing_root_stacked_tertian_and_drops(self):
         pcs = {0, 4, 7}
         closed = generate_voicing(pcs, style="closed", base_octave=4)
@@ -151,6 +168,22 @@ class TestCore(unittest.TestCase):
         c7s11 = identify_chord({0, 4, 7, 10, 6})
         self.assertEqual(c7s11["symbol"], "c7#11")
 
+        # D9#11 {D, F#, A, C, E, G#} and F#m9b5 {F#, A, C, E, G#} identify cleanly
+        d9s11 = identify_chord({2, 6, 9, 0, 4, 8}, prefer_sharps=True)
+        self.assertEqual(d9s11["symbol"], "d9#11")
+        self.assertEqual(d9s11["spelling"], "d f# a c e g#")
+
+        fsm9b5 = identify_chord({6, 9, 0, 4, 8}, prefer_sharps=True)
+        self.assertEqual(fsm9b5["symbol"], "f#m9b5")
+
+        # Double-sharp '##' notation parses cleanly
+        self.assertEqual(parse_pitch_class("f##"), 7)
+        self.assertEqual(identify_chord({3, 7, 10, 1}, prefer_sharps=True)["spelling"], "d# fx a# c#")
+
+        # Voicing spelling follows chord tertian spelling (no gb4 in gmaj13, cb5 in db9!)
+        self.assertEqual(name_voicing([64, 67, 71, 74, 78], prefer_sharps=False, spelling="g b d f# a e"), "e4 g4 b4 d5 f#5")
+        self.assertEqual(name_voicing([61, 65, 68, 71], prefer_sharps=False, spelling="db f ab cb"), "db4 f4 ab4 cb5")
+
     def test_neo_riemannian_plr_and_prp_fix(self):
         # Major -> Minor PRP is diff == 3 (C major -> eb minor), NOT diff == 1!
         plr_c_ebm = classify_plr_transformation(0, False, 3, True)
@@ -175,6 +208,14 @@ class TestCore(unittest.TestCase):
         # Key signature delta checks
         d_c_gsm = key_signature_delta(0, "major", 8, "natural_minor", "c", "g#")
         self.assertEqual(d_c_gsm["minimal_delta"], 5)
+
+        # Riemannian dualism: on minor keys, RL is +1 fifth (dominant) and LR is -1 fifth (subdominant)
+        plr_am_em = classify_plr_transformation(9, True, 4, True)
+        self.assertEqual(plr_am_em["word"], "RL")
+        self.assertIn("+1 fifth", plr_am_em["description"])
+        plr_am_dm = classify_plr_transformation(9, True, 2, True)
+        self.assertEqual(plr_am_dm["word"], "LR")
+        self.assertIn("-1 fifth", plr_am_dm["description"])
 
     def test_format_table_alignment(self):
         tbl = format_table(
@@ -237,10 +278,28 @@ class TestCore(unittest.TestCase):
         extra_pitches = {x["pitch"] for x in ex6["extra_common_tones"]}
         self.assertIn("B", extra_pitches)
         self.assertIn("F#", extra_pitches)
+        self.assertIn("bridged minimal overlap", ex6["smoothness"])
+
+        # Flat-key pivots preserve flat spelling (Gb major -> Eb minor uses gb, abm, cb, NOT f#, g#min, b)
+        ex_gb = suggest_modulation(parse_key_string("Gb major"), parse_key_string("Eb minor"))
+        pivot_names = [p["name"] for p in ex_gb["pivots"]]
+        self.assertIn("gb", pivot_names)
+        self.assertIn("cb", pivot_names)
+        self.assertNotIn("f#", pivot_names)
+
+        # Parallel same-tonic modulation does not report a trivial bdim7 == bdim7 pivot
+        ex_par = suggest_modulation(parse_key_string("C major"), parse_key_string("c minor"))
+        self.assertIsNone(ex_par["dim7_pivot"])
 
     def test_detect_key_krumhansl_robustness(self):
         # Basic triad
         self.assertEqual(detect_key([0, 4, 7])[0]["name"], "c major")
+
+        # Open diatonic scale collection c d e f g a b MUST detect c major (never b locrian!)
+        self.assertEqual(detect_key([0, 2, 4, 5, 7, 9, 11])[0]["name"], "c major")
+
+        # Whole-tone scale starting on C detects c whole_tone (not a# whole_tone)
+        self.assertEqual(detect_key([0, 2, 4, 6, 8, 10])[0]["name"], "c whole_tone")
 
         # Chromatic passing tone F# in a heavily C-major melody MUST stay in C major (not G major!)
         mel = [0, 4, 7, 0, 4, 7, 0, 2, 4, 5, 6, 7, 4, 2, 0]
@@ -254,14 +313,16 @@ class TestCore(unittest.TestCase):
         self.assertIn("minor", top_min["scale"])
 
     def test_harmonize_viterbi_arpeggio_and_chromatic(self):
-        # Diatonic scale with smooth voicing
+        # Diatonic scale (voicings dropped from harmonize)
         notes = parse_text("c4 d4 e4 f4 g4 a4 b4 c5")
-        harm = harmonize(notes, voicing_style="smooth")
+        harm = harmonize(notes)
         romans = [h["roman"] for h in harm]
         self.assertEqual(romans[0], "I")
         self.assertEqual(romans[-1], "I")
         self.assertTrue(any(r in ("IV", "V", "vi") for r in romans))
-        self.assertTrue(all("voicing_name" in h for h in harm))
+        self.assertTrue(all("voicing_name" not in h for h in harm))
+        # Pure diatonic scale should not inject spurious secondary dominants
+        self.assertTrue(all(not r.startswith("V7/") for r in romans))
 
         # Sub-beat C major arpeggio should hold I instead of thrashing chords every eighth note
         arp = parse_text("c4e e4e g4e c5e")
@@ -269,17 +330,35 @@ class TestCore(unittest.TestCase):
         self.assertEqual(arp_harm[0]["roman"], "I")
         self.assertEqual(arp_harm[1]["roman"], "I")
 
-        # Chromatic F# resolving to G in C major invokes V7/V (D7)
+        # Chromatic F# resolving to G in C major invokes V7/V (D7) and spells melody note as f# (never gb!)
         chrom = parse_text("c4q e4q f#4q g4h")
         chrom_harm = harmonize(chrom, key="C major")
         self.assertEqual(chrom_harm[2]["roman"], "V7/V")
+        self.assertEqual(chrom_harm[2]["chord"], "d7")
+        self.assertEqual(chrom_harm[2]["melody_note"], "f#")
         self.assertEqual(chrom_harm[3]["roman"], "V")
+        self.assertEqual(chrom_harm[1]["chord"], "am")
+
+        # G minor raised leading tone F# spells as f# (never gb!) over V (d)
+        gm_notes = parse_text("g4 a4 bb4 c5 d5 eb5 f#5 g5")
+        gm_harm = harmonize(gm_notes, key="G minor")
+        self.assertEqual(gm_harm[6]["melody_note"], "f#")
+        self.assertEqual(gm_harm[6]["roman"], "V")
+
+        # C# minor raised leading tone B# spells as b# (never c!) over V (g#)
+        csm_notes = parse_text("c#4 d#4 e4 f#4 g#4 a4 b#4 c#5")
+        csm_harm = harmonize(csm_notes, key="C# minor")
+        self.assertEqual(csm_harm[6]["melody_note"], "b#")
 
         # Minor melody ending ^7 -> ^1 uses major V -> i
         minor_notes = parse_text("a4 b4 c5 d5 e5 f5 g#5 a5")
         minor_harm = harmonize(minor_notes)
         self.assertEqual(minor_harm[-2]["roman"], "V")
         self.assertEqual(minor_harm[-1]["roman"], "i")
+
+        # Secondary dominants with sevenths use V7/V (never V7/V7)
+        chrom_7 = harmonize(parse_text("c4 e4 f#4 g4"), include_sevenths=True, key="C major")
+        self.assertEqual(chrom_7[2]["roman"], "V7/V")
 
     def test_generator_theory_fixes(self):
         c_vamp = [{0, 4, 7}, {5, 9, 0}, {7, 11, 2}, {0, 4, 7}]  # C - F - G - C
@@ -381,7 +460,7 @@ class TestCore(unittest.TestCase):
             'grid --length-sec 240 --tempo 80 --meter 4/4 --top ABACABA --sub "A=aaba,B=aabc,C=aabc"',
             'subs "c e g bb" --target f',
             'key "c d e f g a b"',
-            'harmonize "c4 e4 g4 a4" --voicing drop2',
+            'harmonize "c4 e4 g4 a4"',
             'generate "ab c eb g | ab c d f" --form ABA --seed 1',
             'negative "c4 e4 g4" --key "C major"',
             'modulate "C minor" "Eb major" --all-24',
@@ -391,8 +470,10 @@ class TestCore(unittest.TestCase):
             self.assertTrue(len(stdout) > 0)
 
         # Security / invalid input checks
-        code, _, _ = execute_command('parse "Dockerfile"', allow_files=False)
+        code, _, _ = execute_command('parse "LICENSE"', allow_files=False)
         self.assertEqual(code, 2)
+        code_df, _, _ = execute_command('parse "src/Dockerfile"', allow_files=False)
+        self.assertEqual(code_df, 2)
         code2, _, stderr2 = execute_command('parse "song.mid"', allow_files=False)
         self.assertEqual(code2, 2)
         self.assertIn("disabled in web mode", stderr2)
@@ -440,7 +521,11 @@ class TestCore(unittest.TestCase):
             200,
         )
         self.assertEqual(client.post("/api/subs", json={"pitches": "g b d f", "target": "c"}).status_code, 200)
-        self.assertEqual(client.post("/api/harmonize", json={"input": "c4q d4q e4q c4q", "voicing": "smooth"}).status_code, 200)
+        harm_resp = client.post("/api/harmonize", json={"input": "c4q e4q f#4q g4h", "key": "C major"})
+        self.assertEqual(harm_resp.status_code, 200)
+        harm_data = harm_resp.json()
+        self.assertNotIn("voicing", harm_data)
+        self.assertEqual(harm_data["events"][2]["melody_note"], "f#")
         self.assertEqual(client.post("/api/negative", json={"input": "c4 e4 g4 b4", "key": "C major"}).status_code, 200)
         self.assertEqual(
             client.post("/api/grid", json={"length_sec": 240, "tempo": 80, "meter": "4/4", "top": "ABACA", "sub": "A=aaba,B=aabc,C=aabc"}).status_code,
@@ -480,10 +565,6 @@ class TestCore(unittest.TestCase):
         self.assertEqual(font_bold.status_code, 200)
         self.assertEqual(client.get("/fonts/nope.woff").status_code, 404)
 
-        howto_resp = client.get("/api/howto")
-        self.assertEqual(howto_resp.status_code, 200)
-        self.assertIn("sandwich howto", howto_resp.json()["howto"])
-
     def test_strict_no_audio_ever(self):
         """Rule #1: NO AUDIO EVER NO MATTER WHAT."""
         repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -511,9 +592,9 @@ class TestCore(unittest.TestCase):
         """Enforce no 'silent' anywhere, and no '**' or backticks in docs or CLI output."""
         repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         no_silent_paths = [
-            os.path.join(repo_root, "readme.md"),
+            os.path.join(repo_root, "docs", "readme.md"),
             os.path.join(repo_root, "docs", "howto.md"),
-            os.path.join(repo_root, "pyproject.toml"),
+            os.path.join(repo_root, "src", "pyproject.toml"),
             os.path.join(repo_root, "sandwich.py"),
             os.path.join(repo_root, "src", "core.py"),
             os.path.join(repo_root, "src", "main.py"),
@@ -526,7 +607,7 @@ class TestCore(unittest.TestCase):
             self.assertNotIn("silent", txt.lower(), f"Found forbidden word 'silent' in {path}")
 
         for doc_path in (
-            os.path.join(repo_root, "readme.md"),
+            os.path.join(repo_root, "docs", "readme.md"),
             os.path.join(repo_root, "docs", "howto.md"),
         ):
             with open(doc_path, "r", encoding="utf-8") as f:
@@ -535,7 +616,7 @@ class TestCore(unittest.TestCase):
             if doc_path.endswith("howto.md"):
                 self.assertNotIn("`", doc_txt, f"Found backtick in {doc_path}")
 
-        with open(os.path.join(repo_root, "readme.md"), "r", encoding="utf-8") as f:
+        with open(os.path.join(repo_root, "docs", "readme.md"), "r", encoding="utf-8") as f:
             readme_txt = f.read()
         self.assertIn("## frequently asked question\n", readme_txt.lower())
         self.assertNotIn("frequently asked questions", readme_txt.lower())
@@ -551,7 +632,7 @@ class TestCore(unittest.TestCase):
             'grid --length-sec 120 --tempo 80 --meter 4/4 --top ABACABA --sub "A=aaba,B=aabc,C=aabc"',
             'subs "g b d f" --target c',
             'key "c d e f g a b"',
-            'harmonize "c4q d4q e4q c4q" --voicing smooth',
+            'harmonize "c4q d4q e4q c4q"',
             'generate "ab c eb g | ab c d f" --form ABA --seed 1',
             'negative "c4 e4 g4 b4" --key "C major"',
             'modulate "C major" "g# minor" --all-24',

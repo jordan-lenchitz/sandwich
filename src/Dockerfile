@@ -11,20 +11,17 @@ RUN groupadd --gid 10001 appuser && \
     useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser
 
 # Set the working directory in the container
-WORKDIR /app
+WORKDIR /app/src
 
-# Copy the requirements file into the container at /app
+# Copy requirements first for layer caching
 COPY requirements.txt .
 
 # Install any needed packages specified in requirements.txt
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# Copy the current directory contents into the container at /app
+# Copy the src/ contents into the container at /app/src
 COPY --chown=appuser:appuser . .
-
-# Move into the src directory for execution
-WORKDIR /app/src
 
 # Drop root privileges
 USER appuser

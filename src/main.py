@@ -3,7 +3,7 @@ main.py - FastAPI web service for the sandwich music theory workbench.
 
 - Zero audio APIs.
 - Structured JSON endpoints for every music-theory engine module.
-- Interactive button-driven web UI plus CLI parity via /api/run and docs/howto.md.
+- Interactive button-driven web UI plus CLI parity via /api/run.
 """
 
 import html
@@ -26,18 +26,14 @@ import section_grid
 import tritone_subs
 from core import (
     SCALES,
+    analyze_negative_harmony,
     detect_enharmonic_preference,
     detect_key,
     generate_voicing,
     harmonize,
     identify_chord,
-    key_prefers_sharps,
-    name_pitch,
     name_pitch_set,
-    name_pitch_with_octave,
     name_voicing,
-    negative_transform,
-    negative_transform_midi,
     optimize_voice_leading,
     parse_key_string,
     parse_pitch_class,
@@ -51,7 +47,7 @@ from web_ui import WORKBENCH_HTML
 
 app = FastAPI(
     title="sandwich — Music Theory Workbench",
-    description="Pure-Python music theory toolkit for functional voice-leading, tritone substitutions, negative harmony, and recursive form.",
+    description="Pure-Python music theory toolkit for tritone substitutions, modulation, negative harmony, and recursive form.",
     version="3.0.0",
 )
 
@@ -151,22 +147,11 @@ def render_markdown_to_html(md_text: str) -> str:
     return "\n".join(out)
 
 
-def load_howto_text() -> str:
-    """Read docs/howto.md directly as plain text for the web terminal and /api/howto."""
-    repo_root = os.path.dirname(_THIS_DIR)
-    howto_path = os.path.join(repo_root, "docs", "howto.md")
-    if not os.path.isfile(howto_path):
-        return "docs/howto.md not found."
-    with open(howto_path, "r", encoding="utf-8") as f:
-        return f.read().strip()
-
-
 def _render_page(command: str = "", stdout: str = "", stderr: str = "") -> str:
     return _INDEX_TEMPLATE.render(
         command=command,
         stdout=stdout,
         stderr=stderr,
-        howto_text=load_howto_text(),
         subcommands=ALLOWED_SUBCOMMANDS,
     )
 
@@ -199,7 +184,6 @@ class SubsRequest(BaseModel):
 class HarmonizeRequest(BaseModel):
     input: str = Field(..., max_length=4000)
     format: Optional[str] = Field(default="text", max_length=16)
-    voicing: Optional[str] = Field(default="smooth", max_length=16)
     sevenths: bool = False
     key: Optional[str] = Field(default=None, max_length=64)
 
@@ -265,11 +249,6 @@ async def serve_font(font_name: str):
 @app.get("/healthz")
 async def healthz():
     return {"status": "ok", "service": "sandwich-app", "version": "3.0.0"}
-
-
-@app.get("/api/howto")
-async def api_howto():
-    return {"howto": load_howto_text()}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -388,22 +367,17 @@ async def api_subs(req: SubsRequest):
 @app.post("/api/harmonize")
 async def api_harmonize(req: HarmonizeRequest):
     try:
-        if req.voicing not in (None, "", "closed", "drop2", "drop3", "smooth"):
-            raise ValueError(f"Invalid voicing style: {req.voicing!r}")
         fmt = req.format if req.format in ("text", "lilypond", "musicxml") else "text"
         notes = melody_parser.load_melody(req.input, fmt=fmt, allow_files=False)
         if not notes:
             raise ValueError("No notes found in melody input")
-        voicing = req.voicing or None
         events = harmonize(
             notes,
-            voicing_style=voicing,
             include_sevenths=req.sevenths,
             key=req.key or None,
         )
         return {
             "key": events[0]["key"] if events else "unknown",
-            "voicing": voicing,
             "events": [{**e, "pcs": sorted(e["pcs"])} for e in events],
         }
     except Exception as exc:
@@ -414,48 +388,23 @@ async def api_harmonize(req: HarmonizeRequest):
 async def api_negative(req: NegativeRequest):
     try:
         key_info = parse_key_string(req.key)
-        root = key_info["root"]
-        prefer_sharps = key_prefers_sharps(root, key_info["scale"], key_info.get("root_name"))
         notes = melody_parser.parse_text(req.input)
         if not notes:
             raise ValueError("No pitches found in input")
-        pcs = [n["pc"] for n in notes]
-        neg_pcs = negative_transform(pcs, root)
-        has_oct = any(n["octave"] is not None for n in notes)
-
-        orig_tokens, neg_tokens = [], []
-        if has_oct:
-            midis = [n["pc"] + 12 * ((n["octave"] if n["octave"] is not None else 4) + 1) for n in notes]
-            neg_midis = negative_transform_midi(midis, root)
-            for n, nm, npc in zip(notes, neg_midis, neg_pcs, strict=True):
-                if n["octave"] is not None:
-                    orig_tokens.append(f"{n['name']}{n['octave']}")
-                    neg_tokens.append(name_pitch_with_octave(nm, prefer_sharps=prefer_sharps))
-                else:
-                    orig_tokens.append(n["name"])
-                    neg_tokens.append(name_pitch(npc, prefer_sharps=prefer_sharps))
-        else:
-            for n, npc in zip(notes, neg_pcs, strict=True):
-                orig_tokens.append(n["name"])
-                neg_tokens.append(name_pitch(npc, prefer_sharps=prefer_sharps))
-
-        u_orig, u_neg = set(pcs), set(neg_pcs)
-        axis_low = name_pitch((root + 3) % 12, prefer_sharps=False)
-        axis_high = name_pitch((root + 4) % 12, prefer_sharps=prefer_sharps)
-
+        res = analyze_negative_harmony(notes, key_info)
         return {
-            "key": key_info["name"],
-            "root": root,
-            "axis": f"{axis_low} | {axis_high}",
+            "key": res["key"],
+            "root": res["root"],
+            "axis": res["axis"],
             "original": {
-                "tokens": orig_tokens,
-                "pcs": pcs,
-                "chord": identify_chord(u_orig, prefer_sharps=prefer_sharps)["symbol"] if 2 <= len(u_orig) <= 5 else None,
+                "tokens": res["original"]["tokens"],
+                "pcs": res["original"]["pcs"],
+                "chord": res["original"]["chord"],
             },
             "negative": {
-                "tokens": neg_tokens,
-                "pcs": neg_pcs,
-                "chord": identify_chord(u_neg, prefer_sharps=prefer_sharps)["symbol"] if 2 <= len(u_neg) <= 5 else None,
+                "tokens": res["negative"]["tokens"],
+                "pcs": res["negative"]["pcs"],
+                "chord": res["negative"]["chord"],
             },
         }
     except ValueError as exc:
@@ -511,7 +460,7 @@ async def api_generate(req: GenerateRequest):
                     "spelling": info.get("spelling") or name_pitch_set(chord_pcs, prefer_sharps=prefer_sharps),
                     "pcs": sorted(chord_pcs),
                     "voicing": v,
-                    "voicing_name": name_voicing(v, prefer_sharps=prefer_sharps) if v else None,
+                    "voicing_name": name_voicing(v, prefer_sharps=prefer_sharps, spelling=info.get("spelling")) if v else None,
                 })
             sections.append({"section": entry["section"], "rules": entry["rules"], "bars": bars})
         return {"form": req.form.upper(), "sections": sections}
@@ -527,7 +476,8 @@ async def api_parse(req: ParseRequest):
         total_dur = max((n["start"] + n["duration"] for n in notes), default=0.0)
         pcs = [n["pc"] for n in notes]
         weights = [n["duration"] for n in notes]
-        key_cands = detect_key(pcs, weights=weights)[:10] if pcs else []
+        pref = detect_enharmonic_preference([str(n.get("name", "")) for n in notes])
+        key_cands = detect_key(pcs, weights=weights, prefer_sharps_hint=pref)[:10] if pcs else []
         return {
             "note_count": len(notes),
             "total_duration": total_dur,

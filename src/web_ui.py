@@ -775,7 +775,7 @@ const MODES = [
 ];
 
 const VAMP_PRESETS = [
-    { label: 'abmaj7 | bb6 | abmaj7 | dbmaj7', val: 'ab c eb g | ab c d f | ab c eb g | ab c db f' },
+    { label: 'abmaj7 | dm7b5 | abmaj7 | dbmaj7', val: 'ab c eb g | ab c d f | ab c eb g | ab c db f' },
     { label: 'cmaj7 | am7 | dm7 | g7', val: 'c e g b | a c e g | d f a c | g b d f' },
     { label: 'dm7 | g7 | cmaj7 | a7', val: 'd f a c | g b d f | c e g b | a c# e g' },
     { label: 'fm7 | bb7 | ebmaj7 | abmaj7', val: 'f ab c eb | bb d f ab | eb g bb d | ab c eb g' },
@@ -1055,7 +1055,7 @@ function renderKeyTool() {
             ['d', 'e', 'f', 'g', 'a', 'b', 'c'],
             ['eb', 'f', 'g', 'a', 'bb', 'c', 'd'],
             ['bb', 'db', 'eb', 'e', 'f', 'ab'],
-            ['f#', 'g#', 'a', 'b', 'c#', 'd', 'f']
+            ['d', 'e', 'f', 'g', 'a', 'bb', 'c#']
         ];
         const pick = nextPick(presets);
         selected = new Set(pick);
@@ -1304,16 +1304,6 @@ function renderHarmonizeTool() {
             </div>
             <div class="row">
                 <div class="field">
-                    <label for="harm-voicing">voicing</label>
-                    <select id="harm-voicing">
-                        <option value="smooth" selected>smooth voice leading</option>
-                        <option value="drop2">drop 2</option>
-                        <option value="drop3">drop 3</option>
-                        <option value="closed">closed</option>
-                        <option value="">none</option>
-                    </select>
-                </div>
-                <div class="field">
                     <label for="harm-key">key override</label>
                     <select id="harm-key">
                         <option value="">auto detect</option>
@@ -1339,7 +1329,6 @@ function renderHarmonizeTool() {
     `;
     const presetSel = document.getElementById('harm-preset');
     const inp = document.getElementById('harm-input');
-    const voicingSel = document.getElementById('harm-voicing');
     const keySel = document.getElementById('harm-key');
     const sevChk = document.getElementById('harm-sevenths');
 
@@ -1365,16 +1354,13 @@ function renderHarmonizeTool() {
             const data = await postJson('/api/harmonize', {
                 input: inp.value,
                 format: 'text',
-                voicing: voicingSel.value || null,
                 sevenths: sevChk.checked,
                 key: keySel.value || null
             });
-            const hasV = data.events.some(e => e.voicing_name);
-            const headers = hasV ? ['start', 'note', 'chord', 'roman', 'voicing'] : ['start', 'note', 'chord', 'roman'];
-            const rows = data.events.map(e => hasV
-                ? [e.start.toFixed(2), e.melody_note, e.chord, e.roman, e.voicing_name || '']
-                : [e.start.toFixed(2), e.melody_note, e.chord, e.roman]
-            );
+            const headers = ['start', 'note', 'chord', 'roman'];
+            const rows = data.events.map(e => [
+                e.start.toFixed(2), e.melody_note, e.chord, e.roman
+            ]);
             const html = `<div class="summary-row"><span class="summary-item"><strong>key:</strong> ${esc(data.key)}</span></div>` +
                 renderTable(headers, rows, new Set([0]));
             showResult(html, data);

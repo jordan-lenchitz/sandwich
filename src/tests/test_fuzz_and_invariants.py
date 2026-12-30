@@ -134,12 +134,14 @@ class TestMusicTheoryInvariants(unittest.TestCase):
                 self.assertEqual(top["root"], r, f"detect_key failed transposition for {scale_name} root={r}: {top}")
 
         # 3. Tritone substitution ranking is transposition-equivariant for dominant 7ths
+        #    and never emits same-root chords
         for r in range(12):
             dom7 = {(r + iv) % 12 for iv in QUALITIES["7"]}
             ranked = rank_candidates(generate_candidates(dom7, f"dom{r}", orig_root=r))
             self.assertEqual(ranked[0]["root"], (r + 6) % 12)
             self.assertEqual(ranked[0]["quality"], "7")
             self.assertTrue(ranked[0]["guide_tone_swap"])
+            self.assertTrue(all(c["root"] != r for c in ranked))
 
     def test_voicing_invariants_across_all_roots_and_qualities(self):
         for q_name, ivs in QUALITIES.items():

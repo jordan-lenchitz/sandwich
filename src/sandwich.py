@@ -22,6 +22,7 @@ import melody_parser
 import section_grid
 import tritone_subs
 from core import (
+    analyze_negative_harmony,
     detect_enharmonic_preference,
     detect_key,
     format_table,
@@ -29,12 +30,8 @@ from core import (
     harmonize,
     identify_chord,
     key_prefers_sharps,
-    name_pitch,
     name_pitch_set,
-    name_pitch_with_octave,
     name_voicing,
-    negative_transform,
-    negative_transform_midi,
     optimize_voice_leading,
     parse_key_string,
     parse_pitch_class,
@@ -100,7 +97,6 @@ def build_parser() -> argparse.ArgumentParser:
     harm_parser = subparsers.add_parser("harmonize", help="Viterbi functional harmonization for a melody")
     harm_parser.add_argument("input", help="File path or quoted text")
     harm_parser.add_argument("--format", choices=["text", "midi", "lilypond", "musicxml"], default=None)
-    harm_parser.add_argument("--voicing", choices=["closed", "drop2", "drop3", "smooth"], help="Voicing style")
     harm_parser.add_argument("--sevenths", action="store_true", help="Use diatonic 7th chords")
     harm_parser.add_argument("--key", default=None, help="Override key detection (e.g. 'C major', 'a minor')")
     harm_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
@@ -185,7 +181,6 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
                 raise ValueError("no notes found to harmonize")
             results = harmonize(
                 notes,
-                voicing_style=args.voicing,
                 include_sevenths=getattr(args, "sevenths", False),
                 key=getattr(args, "key", None),
             )
@@ -197,7 +192,6 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
             serializable = [{**r, "pcs": sorted(r["pcs"])} for r in results]
             print(json.dumps({
                 "key": results[0].get("key", "unknown") if results else "unknown",
-                "voicing_style": args.voicing,
                 "events": serializable,
             }, indent=2))
             return 0
@@ -205,21 +199,12 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
         detected_key = results[0].get("key", "unknown") if results else "unknown"
         print("Suggested Harmonization")
         print(f"Key: {detected_key}")
-        if args.voicing:
-            print(f"Voicing Style: {args.voicing}")
-            print()
-            rows = [
-                [f"{r['start']:.2f}", r["melody_note"], r["chord"], r["roman"], r["voicing_name"]]
-                for r in results
-            ]
-            print(format_table(["Start", "Note", "Chord", "Roman", "Voicing"], rows, right_align={0}))
-        else:
-            print()
-            rows = [
-                [f"{r['start']:.2f}", r["melody_note"], r["chord"], r["roman"]]
-                for r in results
-            ]
-            print(format_table(["Start", "Note", "Chord", "Roman"], rows, right_align={0}))
+        print()
+        rows = [
+            [f"{r['start']:.2f}", r["melody_note"], r["chord"], r["roman"]]
+            for r in results
+        ]
+        print(format_table(["Start", "Note", "Chord", "Roman"], rows, right_align={0}))
         return 0
 
     elif args.command == "generate":
@@ -251,7 +236,7 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
                             "spelling": info.get("spelling") or name_pitch_set(chord_pcs, prefer_sharps=prefer_sharps),
                             "pcs": sorted(chord_pcs),
                             "voicing": voicing,
-                            "voicing_name": name_voicing(voicing, prefer_sharps=prefer_sharps) if voicing else None,
+                            "voicing_name": name_voicing(voicing, prefer_sharps=prefer_sharps, spelling=info.get("spelling")) if voicing else None,
                         })
                     out_sections.append({
                         "section": entry["section"],
@@ -293,7 +278,7 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
 
                     if voicing:
                         prev_voicing = voicing
-                        row.append(name_voicing(voicing, prefer_sharps=prefer_sharps))
+                        row.append(name_voicing(voicing, prefer_sharps=prefer_sharps, spelling=info.get("spelling")))
 
                     rows.append(row)
 
@@ -307,79 +292,25 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
     elif args.command == "negative":
         try:
             key_info = parse_key_string(args.key)
-            root = key_info["root"]
-            prefer_sharps = key_prefers_sharps(root, key_info["scale"], key_info.get("root_name"))
             notes = melody_parser.parse_text(args.input)
             if not notes:
                 raise ValueError("no pitches found in input")
 
-            pcs = [n["pc"] for n in notes]
-            neg_pcs = negative_transform(pcs, root)
-
-            has_octaves = any(n["octave"] is not None for n in notes)
-            orig_tokens = []
-            neg_tokens = []
-            orig_midis: list[Optional[int]] = []
-            neg_midis_out: list[Optional[int]] = []
-
-            if has_octaves:
-                midi_notes = [
-                    n["pc"] + 12 * ((n["octave"] if n["octave"] is not None else 4) + 1)
-                    for n in notes
-                ]
-                neg_midis = negative_transform_midi(midi_notes, root)
-                for n, om, neg_m, npc in zip(notes, midi_notes, neg_midis, neg_pcs, strict=True):
-                    if n["octave"] is not None:
-                        orig_tokens.append(f"{n['name']}{n['octave']}")
-                        neg_tokens.append(name_pitch_with_octave(neg_m, prefer_sharps=prefer_sharps))
-                        orig_midis.append(om)
-                        neg_midis_out.append(neg_m)
-                    else:
-                        orig_tokens.append(n["name"])
-                        neg_tokens.append(name_pitch(npc, prefer_sharps=prefer_sharps))
-                        orig_midis.append(None)
-                        neg_midis_out.append(None)
-            else:
-                for n, npc in zip(notes, neg_pcs, strict=True):
-                    orig_tokens.append(n["name"])
-                    neg_tokens.append(name_pitch(npc, prefer_sharps=prefer_sharps))
-                    orig_midis.append(None)
-                    neg_midis_out.append(None)
-
-            unique_orig = set(pcs)
-            unique_neg = set(neg_pcs)
-            # Only label as a chord when pitch-class set is chord-sized (2..5 unique PCs)
-            orig_label = identify_chord(unique_orig, prefer_sharps=prefer_sharps)["symbol"] if 2 <= len(unique_orig) <= 5 else None
-            neg_label = identify_chord(unique_neg, prefer_sharps=prefer_sharps)["symbol"] if 2 <= len(unique_neg) <= 5 else None
-
-            axis_low = name_pitch((root + 3) % 12, prefer_sharps=False)
-            axis_high = name_pitch((root + 4) % 12, prefer_sharps=prefer_sharps)
+            res = analyze_negative_harmony(notes, key_info)
 
             if getattr(args, "as_json", False):
-                print(json.dumps({
-                    "key": key_info["name"],
-                    "root": root,
-                    "axis": f"{axis_low} | {axis_high}",
-                    "original": {
-                        "tokens": orig_tokens,
-                        "pcs": pcs,
-                        "midis": orig_midis,
-                        "chord": orig_label,
-                    },
-                    "negative": {
-                        "tokens": neg_tokens,
-                        "pcs": neg_pcs,
-                        "midis": neg_midis_out,
-                        "chord": neg_label,
-                    },
-                }, indent=2))
+                print(json.dumps(res, indent=2))
                 return 0
 
-            print(f"Negative Harmony (Key: {key_info['name']}, axis: {axis_low} | {axis_high})")
+            unique_orig = set(res["original"]["pcs"])
+            unique_neg = set(res["negative"]["pcs"])
+            orig_label = res["original"]["chord"]
+            neg_label = res["negative"]["chord"]
+            print(f"Negative Harmony (Key: {res['key']}, axis: {res['axis']})")
             orig_suffix = f" ({orig_label})" if orig_label else f" ({len(unique_orig)}-note collection)"
             neg_suffix = f" ({neg_label})" if neg_label else f" ({len(unique_neg)}-note collection)"
-            print(f"Original: {' '.join(orig_tokens)}{orig_suffix}")
-            print(f"Negative: {' '.join(neg_tokens)}{neg_suffix}")
+            print(f"Original: {' '.join(res['original']['tokens'])}{orig_suffix}")
+            print(f"Negative: {' '.join(res['negative']['tokens'])}{neg_suffix}")
         except Exception as e:
             print(f"error: {e}", file=sys.stderr)
             return 2

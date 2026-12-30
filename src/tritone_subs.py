@@ -23,8 +23,10 @@ from core import (
     detect_enharmonic_preference,
     format_chord_symbol,
     format_table,
+    get_spelled_pitch,
     identify_chord,
     infer_root,
+    key_prefers_sharps,
     name_pitch,
     name_pitch_set,
     parse_pitch_class,
@@ -32,18 +34,19 @@ from core import (
 )
 
 QUALITY_PRIORITY = {
-    "7": 0, "7#11": 1, "7b9": 2, "7#9": 3, "7b13": 4, "9": 5, "13": 6,
-    "m7": 7, "m7b5": 8, "dim7": 9, "maj7": 10, "maj7#11": 11, "mmaj7": 12,
-    "m9": 13, "maj9": 14, "aug7": 15, "augmaj7": 16, "7sus4": 17, "7sus2": 18,
-    "6": 19, "m6": 20, "6/9": 21, "m6/9": 22, "add9": 23, "madd9": 24,
-    "m11": 25, "m13": 26, "maj13": 27,
-    "maj": 28, "min": 29, "dim": 30, "aug": 31,
-    "sus2": 32, "sus4": 33, "quartal3": 34, "quartal4": 35,
-    "7shell": 36, "m7shell": 37, "maj7shell": 38,
+    "7": 0, "7#11": 1, "9": 2, "13": 3, "7b9": 4, "7#9": 5, "7b13": 6, "aug7": 7,
+    "9#11": 8, "13#11": 9, "7b9#11": 10,
+    "m7": 11, "m7b5": 12, "m9b5": 13, "dim7": 14, "maj7": 15, "maj7#11": 16, "mmaj7": 17,
+    "m9": 18, "maj9": 19, "maj9#11": 20, "augmaj7": 21, "7sus4": 22, "7sus2": 23,
+    "6": 24, "m6": 25, "6/9": 26, "m6/9": 27, "add9": 28, "madd9": 29,
+    "m11": 30, "m13": 31, "maj13": 32,
+    "maj": 33, "min": 34, "dim": 35, "aug": 36,
+    "sus2": 37, "sus4": 38, "quartal3": 39, "quartal4": 40,
+    "7shell": 41, "m7shell": 42, "maj7shell": 43,
 }
 
-# Core qualities searched by default (unless --all-qualities is set)
-_DEFAULT_EXTENDED_DOMINANTS = frozenset({"7", "7#11", "7b9", "7#9", "7b13", "9", "aug7", "m7b5", "dim7", "m7", "maj7", "mmaj7"})
+# Idiomatic dominant tritone-sub extensions searched by default alongside 4-note / same-size chords
+_DEFAULT_DOMINANT_EXTS = frozenset({"7#11", "9", "13", "7b9", "7#9", "7b13", "aug7"})
 
 
 def parse_pitches(s: str) -> list[int]:
@@ -109,13 +112,15 @@ for _q_name, _intervals in QUALITIES.items():
 
 
 def _candidate_rank_key(c: dict) -> tuple:
+    is_swap = bool(c["guide_tone_swap"])
     return (
-        -int(c["guide_tone_swap"]),
+        -int(is_swap),
         -c["preserved_tritones"],
         -c["target_pull"],
         -c["root_priority"],
         -int(c["tritone_root"]),
-        -int(c.get("exact_size", False)),
+        0 if is_swap else -int(c.get("exact_size", False)),
+        QUALITY_PRIORITY.get(c["quality"], 99) if is_swap else -c["common_tones"],
         -c["common_tones"],
         QUALITY_PRIORITY.get(c["quality"], 99),
         c["root"],
@@ -152,8 +157,13 @@ def generate_candidates(
 
     for entry in _CHORD_CATALOG:
         q = entry["quality"]
+        r = entry["root"]
+        # Same-root chords (e.g. Gaug7 or G7#11 for G7) are recolorings/extensions, never substitutions
+        if r == actual_root:
+            continue
         if not all_qualities:
-            if entry["interval_len"] not in (4, orig_size) and q not in ("7#11", "7b9"):
+            allowed_ext = _DEFAULT_DOMINANT_EXTS if orig_guide is not None else frozenset({"7#11", "7b9"})
+            if entry["interval_len"] not in (4, orig_size) and q not in allowed_ext:
                 continue
             if q.endswith("shell") and orig_size >= 4:
                 continue
@@ -164,7 +174,6 @@ def generate_candidates(
         if not (orig_tritone_partners & pcs_frozen):
             continue
 
-        r = entry["root"]
         if r == tritone_of_root:
             root_priority = 2
         elif r == tritone_of_fifth:
@@ -192,12 +201,27 @@ def generate_candidates(
             elif r == (t_r - 1) % 12 and q in ("dim7", "dim", "m7b5"):
                 target_pull = 1  # vii°7 leading-tone approach
 
-        # Choose clean root spelling (prefer flats for bII7 subs unless sharp input dictates otherwise)
-        cand_sharps = prefer_sharps and r not in (10, 3, 8)
-        r_name = name_pitch(r, prefer_sharps=cand_sharps)
+        # Choose clean root spelling:
+        # - Leading-tone approaches (target_pull == 1) use the target key's 7th degree (e.g. f#dim7 -> G)
+        # - Diminished / half-diminished chords on C#, F#, G# and minor chords on F# avoid double-flat spellings
+        # - Dominant bII7 subs stay flat unless sharp input dictates otherwise
+        _dim_like = q in ("dim", "dim7", "m7b5", "m9b5")
+        _min_like = q.startswith("m") and not q.startswith("maj")
+        if target_pull == 1 and target_root is not None:
+            t_name = name_pitch(target_root % 12, prefer_sharps=key_prefers_sharps(target_root % 12, "major"))
+            r_name = get_spelled_pitch(t_name, 6, r)
+            if len(r_name) > 2:
+                r_name = name_pitch(r, prefer_sharps=(r in (1, 6, 8)))
+        elif _dim_like and r in (1, 6, 8):
+            r_name = name_pitch(r, prefer_sharps=True)
+        elif _min_like and r == 6:
+            r_name = "f#"
+        else:
+            cand_sharps = prefer_sharps and r not in (10, 3, 8)
+            r_name = name_pitch(r, prefer_sharps=cand_sharps)
 
         cand = {
-            "label": format_chord_symbol(r, q, prefer_sharps=cand_sharps),
+            "label": format_chord_symbol(r, q, root_name=r_name),
             "spelling": spell_chord(r_name, q, entry["pcs"]),
             "root": r,
             "quality": q,
@@ -257,12 +281,28 @@ def analyze_tritone_subs(
         rel_ii_orig = (actual_root + 7) % 12
         rel_ii_sub = (sub_root + 7) % 12
         resolved_tonic = (actual_root + 5) % 12
+        tonic_sharps = prefer_sharps if resolved_tonic == 6 else key_prefers_sharps(resolved_tonic, "major")
+        orig_root_name = name_pitch(actual_root, prefer_sharps=prefer_sharps or tonic_sharps)
+        rel_ii_orig_name = get_spelled_pitch(orig_root_name, 4, rel_ii_orig)
+        if len(rel_ii_orig_name) > 2:
+            rel_ii_orig_name = name_pitch(rel_ii_orig, prefer_sharps=tonic_sharps)
+        sub_root_name = name_pitch(sub_root, prefer_sharps=False)
+        rel_ii_sub_name = get_spelled_pitch(sub_root_name, 4, rel_ii_sub)
+        if len(rel_ii_sub_name) > 2:
+            rel_ii_sub_name = name_pitch(rel_ii_sub, prefer_sharps=False)
+        tonic_name = name_pitch(resolved_tonic, prefer_sharps=tonic_sharps)
         ii_v_pair = {
-            "original_ii_v": f"{format_chord_symbol(rel_ii_orig, 'm7', prefer_sharps)} -> {format_chord_symbol(actual_root, '7', prefer_sharps)} -> {name_pitch(resolved_tonic, prefer_sharps)}",
-            "tritone_ii_v": f"{format_chord_symbol(rel_ii_sub, 'm7', False)} -> {format_chord_symbol(sub_root, '7', False)} -> {name_pitch(resolved_tonic, prefer_sharps)}",
+            "original_ii_v": (
+                f"{format_chord_symbol(rel_ii_orig, 'm7', root_name=rel_ii_orig_name)} -> "
+                f"{format_chord_symbol(actual_root, '7', root_name=orig_root_name)} -> {tonic_name}"
+            ),
+            "tritone_ii_v": (
+                f"{format_chord_symbol(rel_ii_sub, 'm7', root_name=rel_ii_sub_name)} -> "
+                f"{format_chord_symbol(sub_root, '7', root_name=sub_root_name)} -> {tonic_name}"
+            ),
             "shared_guide_tones": [
-                name_pitch((actual_root + 4) % 12, prefer_sharps),
-                name_pitch((actual_root + 10) % 12, False),
+                get_spelled_pitch(orig_root_name, 2, (actual_root + 4) % 12),
+                get_spelled_pitch(orig_root_name, 6, (actual_root + 10) % 12),
             ],
         }
 
@@ -324,11 +364,13 @@ def render_table(
     top_n: int,
     ii_v_pair: Optional[dict] = None,
     prefer_sharps: bool = False,
+    orig_spelling: Optional[str] = None,
 ) -> str:
+    pitches_disp = orig_spelling or name_pitch_set(orig_pcs, prefer_sharps=prefer_sharps)
     lines = [
         f"Tritone substitution candidates for {orig_label}",
         "",
-        f"Original pitch classes: {name_pitch_set(orig_pcs, prefer_sharps=prefer_sharps)}",
+        f"Original pitch classes: {pitches_disp}",
     ]
     if ii_v_pair:
         lines.append(
@@ -457,6 +499,7 @@ def run_from_args(args: argparse.Namespace) -> int:
                 args.top,
                 ii_v_pair=analysis["ii_v_pair"],
                 prefer_sharps=prefer_sharps,
+                orig_spelling=analysis["original"]["spelling"],
             )
         )
     return 0

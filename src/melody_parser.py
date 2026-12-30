@@ -25,7 +25,13 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Optional
 
-from core import NAMES_FLAT, NAMES_SHARP, PARSE_MAP, format_table, name_pitch
+from core import (
+    NAMES_FLAT,
+    PARSE_MAP,
+    detect_enharmonic_preference,
+    format_table,
+    name_pitch,
+)
 
 DURATION_TAGS = {"w": 4.0, "h": 2.0, "q": 1.0, "e": 0.5, "s": 0.25, "t": 1.0 / 3}
 FILE_EXTENSIONS = {".txt", ".text", ".midi", ".mid", ".ly", ".lily", ".lilypond", ".xml", ".musicxml", ".mxl"}
@@ -181,13 +187,13 @@ def parse_text(s: str) -> list[dict]:
         if pitch_token not in PARSE_MAP:
             raise ValueError(f"could not parse pitch: {pitch_part!r}")
         pc = PARSE_MAP[pitch_token]
-        prefer_sharp = "#" in pitch_token or "x" in pitch_token
+        normalized_name = pitch_token.replace("##", "x")
         notes.append({
             "pc": pc,
             "octave": octave,
             "start": cursor,
             "duration": _validate_duration(duration, tok),
-            "name": name_pitch(pc, prefer_sharps=prefer_sharp),
+            "name": normalized_name,
             "spelled": pitch_token,
         })
         if len(notes) > MAX_NOTES:
@@ -256,10 +262,18 @@ def _lp_parse_duration(dur_tok: Optional[str], last_duration: float) -> float:
 
 
 def _lp_pitch_display(pitch_tok: str, pc: int) -> str:
-    if "is" in pitch_tok:
-        return NAMES_SHARP[pc]
-    if "es" in pitch_tok or pitch_tok in ("as", "es"):
-        return NAMES_FLAT[pc]
+    letter = "b" if pitch_tok.startswith("h") else pitch_tok[0]
+    acc = pitch_tok[1:]
+    if acc == "isis":
+        return f"{letter}x"
+    if acc in ("eses", "ses"):
+        return f"{letter}bb"
+    if acc == "is":
+        return f"{letter}#"
+    if acc in ("es", "s"):
+        return f"{letter}b"
+    if not acc:
+        return letter
     return NAMES_FLAT[pc]
 
 
@@ -477,12 +491,13 @@ def parse_musicxml(path_or_xml: str, is_inline: bool = False) -> list[dict]:
                 raise ValueError(f"octave out of range (-2..10) in MusicXML note: {octave}")
             pc = (step_to_pc.get(step, 0) + alter) % 12
             spelled = step + ("#" * alter if alter > 0 else ("b" * (-alter) if alter < 0 else ""))
+            display_name = spelled.replace("##", "x") if abs(alter) <= 2 else name_pitch(pc, prefer_sharps=(alter > 0))
             notes.append({
                 "pc": pc,
                 "octave": octave,
                 "start": note_start,
                 "duration": duration,
-                "name": name_pitch(pc, prefer_sharps=(alter > 0)),
+                "name": display_name,
                 "spelled": spelled,
             })
             if len(notes) > MAX_NOTES:
@@ -580,10 +595,12 @@ def format_parsed_melody(notes: list[dict]) -> str:
         pc_counts: dict[int, float] = {}
         for n in notes:
             pc_counts[n["pc"]] = pc_counts.get(n["pc"], 0.0) + n["duration"]
+        pref = detect_enharmonic_preference([str(n.get("name", "")) for n in notes])
+        use_sharps = bool(pref) if pref is not None else False
         ranked = sorted(pc_counts.items(), key=lambda kv: -kv[1])
         lines.append("Pitch class weight (by total duration):")
         for pc, w in ranked[:6]:
-            lines.append(f"  {NAMES_FLAT[pc]:<3s} {w:>6.2f}")
+            lines.append(f"  {name_pitch(pc, prefer_sharps=use_sharps):<3s} {w:>6.2f}")
     lines.append("")
     lines.append(render(notes))
     return "\n".join(lines)

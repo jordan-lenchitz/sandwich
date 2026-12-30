@@ -18,8 +18,8 @@ jobs:
       - name: build tarball
         run: |
           mkdir -p dist/sandwich/src dist/sandwich/docs
-          cp sandwich.py readme.md LICENSE dist/sandwich/
-          cp docs/howto.md dist/sandwich/docs/
+          cp sandwich.py LICENSE dist/sandwich/
+          cp docs/readme.md docs/howto.md dist/sandwich/docs/
           cp src/core.py src/tritone_subs.py src/generator.py src/melody_parser.py src/section_grid.py src/sandwich.py dist/sandwich/src/
           tar -czf sandwich-cli.tar.gz -C dist sandwich
           tar -tzf sandwich-cli.tar.gz
