@@ -56,6 +56,43 @@ class TestTritoneSubs(unittest.TestCase):
         self.assertNotIn("gbm7b5", labels)
         self.assertTrue(any(lbl in ("f#dim7", "f#m7b5") for lbl in labels))
 
+    def test_explicit_flat_gb7_and_triad_shell_demotion(self):
+        # Regression #2: explicit flat gb7 -> cb preserves flat ii-V and guide tones
+        res_gb7 = analyze_tritone_subs({6, 10, 1, 4}, target_root=11, prefer_sharps=False, top_n=5)
+        self.assertEqual(res_gb7["original"]["symbol"], "gb7")
+        self.assertEqual(res_gb7["ii_v_pair"]["original_ii_v"], "dbm7 -> gb7 -> cb")
+        self.assertEqual(res_gb7["ii_v_pair"]["shared_guide_tones"], ["bb", "fb"])
+
+        # Sharp g#7 resolves to c# (not db)
+        res_gs7 = analyze_tritone_subs({8, 0, 3, 6}, orig_root=8, prefer_sharps=True, top_n=5)
+        self.assertEqual(res_gs7["ii_v_pair"]["original_ii_v"], "d#m7 -> g#7 -> c#")
+
+        # CLI parity for explicit flat pitches and --root gb
+        code, stdout, _ = execute_command('subs "gb bb db fb" --target cb --top 5')
+        self.assertEqual(code, 0)
+        self.assertIn("dbm7 -> gb7 -> cb", stdout)
+
+        # Regression #7: 3-note major triad c e g -> f demotes 7shell below full dominants
+        res_triad = analyze_tritone_subs({0, 4, 7}, target_root=5, top_n=5)
+        self.assertNotEqual(res_triad["candidates"][0]["quality"], "7shell")
+        self.assertIn(res_triad["candidates"][0]["label"], ("gb7#11", "gb7b9", "gb7"))
+        top3_qualities = [c["quality"] for c in res_triad["candidates"][:3]]
+        self.assertNotIn("7shell", top3_qualities)
+
+    def test_target_resolution_priority_and_target_aware_ii_v(self):
+        # G7 -> F# (G7 is bII7 of F#): ii-V pair targets f# (not c!) and db7/c#7 swap stays #1
+        res_fs = analyze_tritone_subs({7, 11, 2, 5}, orig_root=7, target_root=6, target_name="f#", top_n=5)
+        self.assertEqual(res_fs["ii_v_pair"]["original_ii_v"], "dm7 -> g7 -> f#")
+        self.assertEqual(res_fs["ii_v_pair"]["tritone_ii_v"], "g#m7 -> c#7 -> f#")
+        self.assertTrue(res_fs["candidates"][0]["guide_tone_swap"])
+        self.assertEqual(res_fs["candidates"][0]["target_pull"], 2)
+
+        # G7 -> E (unrelated target): target-pulling candidates (F7 / B7) rank #1, and misleading -> c ii-V is omitted
+        res_e = analyze_tritone_subs({7, 11, 2, 5}, orig_root=7, target_root=4, target_name="e", top_n=5)
+        self.assertIsNone(res_e["ii_v_pair"])
+        self.assertEqual(res_e["candidates"][0]["target_pull"], 2)
+        self.assertIn(res_e["candidates"][0]["root"], (5, 11))  # F (bII7->E) or B (V7->E)
+
     def test_dim7_symmetry_equivariance_across_all_12_roots(self):
         """
         Regression test: previously _CHORD_CATALOG dropped dim7 roots 3..11,

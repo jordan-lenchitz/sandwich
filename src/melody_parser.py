@@ -109,7 +109,7 @@ def _is_rest_token(tok: str) -> bool:
     if rest.startswith(":"):
         return True
     core = rest.rstrip(".")
-    return core in DURATION_TAGS or core.isdigit()
+    return not core or core in DURATION_TAGS or core.isdigit()
 
 
 def parse_text(s: str) -> list[dict]:

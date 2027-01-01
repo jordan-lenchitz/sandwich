@@ -623,6 +623,39 @@ pre.tree-box {
     gap: 8px;
 }
 
+.download-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    align-items: center;
+}
+
+.notation-block {
+    margin: 14px 0 18px;
+}
+
+.notation-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 8px;
+}
+
+.notation-wrap {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 12px 10px;
+    background: var(--subtle);
+    color: var(--fg);
+}
+
+.notation-wrap svg {
+    display: block;
+    color: var(--fg);
+}
+
 .link-btn {
     background: none;
     border: none;
@@ -810,6 +843,8 @@ const dyslexiaBtn = document.getElementById('dyslexia-btn');
 
 let activeToolName = 'result';
 let lastResultJson = null;
+let lastResultSvg = null;
+let showNotationPref = true;
 let currentSurpriseHandler = null;
 let surpriseIdx = 0;
 
@@ -863,23 +898,89 @@ function downloadLastJson() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function showResult(htmlBody, rawJson) {
-    lastResultJson = rawJson;
+function makeStandaloneSvg(inlineSvg) {
+    if (!inlineSvg) return '';
+    // Ensure downloaded SVG always renders with crisp black ink on white paper
+    let out = inlineSvg.replace(/<svg\b([^>]*)>/, (match, attrs) => {
+        if (/style="/.test(attrs)) {
+            return `<svg${attrs.replace(/style="([^"]*)"/, 'style="$1;color:#000000"')}>`;
+        }
+        return `<svg${attrs} style="color:#000000">`;
+    });
+    if (!/<rect\s+width="100%"\s+height="100%"\s+fill="#ffffff"/.test(out)) {
+        out = out.replace(/(<svg\b[^>]*>)/, '$1\n  <rect width="100%" height="100%" fill="#ffffff"/>');
+    }
+    return out;
+}
+
+function downloadLastSvg() {
+    if (!lastResultSvg) return;
+    const standalone = makeStandaloneSvg(lastResultSvg);
+    const blob = new Blob([standalone], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `sandwich-${activeToolName}.svg`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function showResult(htmlBody, rawJson, svgMarkup) {
+    const cleanJson = rawJson && typeof rawJson === 'object' ? { ...rawJson } : rawJson;
+    if (cleanJson && typeof cleanJson === 'object' && 'svg' in cleanJson) {
+        delete cleanJson.svg;
+    }
+    lastResultJson = cleanJson;
+    lastResultSvg = svgMarkup || null;
     resultPanel.classList.remove('hidden');
-    resultPanel.innerHTML = htmlBody + `
+
+    let notationHtml = '';
+    if (lastResultSvg) {
+        notationHtml = `
+            <div class="notation-block">
+                <div class="notation-bar">
+                    <span class="subhead" style="margin:0;">keyboard notation</span>
+                    <button type="button" class="link-btn" id="toggle-notation-btn">${showNotationPref ? 'hide notation' : 'show notation'}</button>
+                </div>
+                <div class="notation-wrap${showNotationPref ? '' : ' hidden'}" id="notation-wrap">${lastResultSvg}</div>
+            </div>
+        `;
+    }
+
+    const svgDownloadBtn = lastResultSvg
+        ? '<button type="button" class="link-btn" id="download-svg-btn">download svg</button>'
+        : '';
+
+    resultPanel.innerHTML = notationHtml + htmlBody + `
         <div class="json-section">
-            <button type="button" class="link-btn" id="download-json-btn">download json</button>
+            <div class="download-links">
+                <button type="button" class="link-btn" id="download-json-btn">download json</button>
+                ${svgDownloadBtn}
+            </div>
             <details class="json-toggle">
                 <summary>view json</summary>
-                <pre class="json-box">${esc(JSON.stringify(rawJson, null, 2))}</pre>
+                <pre class="json-box">${esc(JSON.stringify(cleanJson, null, 2))}</pre>
             </details>
         </div>
     `;
     document.getElementById('download-json-btn').addEventListener('click', downloadLastJson);
+    if (lastResultSvg) {
+        document.getElementById('download-svg-btn').addEventListener('click', downloadLastSvg);
+        const toggleBtn = document.getElementById('toggle-notation-btn');
+        const wrap = document.getElementById('notation-wrap');
+        toggleBtn.addEventListener('click', () => {
+            showNotationPref = !showNotationPref;
+            wrap.classList.toggle('hidden', !showNotationPref);
+            toggleBtn.textContent = showNotationPref ? 'hide notation' : 'show notation';
+        });
+    }
 }
 
 function showError(msg) {
     lastResultJson = null;
+    lastResultSvg = null;
     resultPanel.classList.remove('hidden');
     resultPanel.innerHTML = `<div class="error-box">${esc(msg)}</div>`;
 }
@@ -1133,7 +1234,8 @@ function renderSubsTool() {
             const payload = {
                 target: tSel.value || null,
                 top: parseInt(topSel.value, 10),
-                all_qualities: allChk.checked
+                all_qualities: allChk.checked,
+                include_svg: true
             };
             if (pTxt.value.trim()) {
                 payload.pitches = pTxt.value.trim();
@@ -1154,7 +1256,7 @@ function renderSubsTool() {
                 c.label, c.spelling, String(c.common_tones), (c.notes || []).join('; ')
             ]);
             html += renderTable(['candidate', 'pitches', 'common', 'notes'], rows, new Set([2]), new Set([3]));
-            showResult(html, data);
+            showResult(html, data, data.svg);
         } catch (e) { showError(e.message); }
     }
 
@@ -1244,9 +1346,13 @@ function renderGenerateTool() {
                 vamp: vampInp.value,
                 form: formSel.value,
                 voicing: voicingSel.value || null,
-                seed: seedVal
+                seed: seedVal,
+                include_svg: true
             });
-            let html = `<div class="summary-row"><span class="summary-item"><strong>form:</strong> ${esc(data.form)}</span></div>`;
+            let html = `<div class="summary-row">
+                <span class="summary-item"><strong>form:</strong> ${esc(data.form)}</span>
+                ${data.seed != null ? `<span class="summary-item"><strong>seed:</strong> ${esc(data.seed)}</span>` : ''}
+            </div>`;
             for (const sec of data.sections) {
                 const hasVoicing = sec.bars.some(b => b.voicing_name);
                 const headers = hasVoicing ? ['bar', 'chord', 'pitches', 'voicing'] : ['bar', 'chord', 'pitches'];
@@ -1257,7 +1363,7 @@ function renderGenerateTool() {
                 html += `<div class="subhead">section ${esc(sec.section)} (${esc(sec.rules.join(', '))})</div>`;
                 html += renderTable(headers, rows, new Set([0]));
             }
-            showResult(html, data);
+            showResult(html, data, data.svg);
         } catch (e) { showError(e.message); }
     }
 
@@ -1320,7 +1426,7 @@ function renderHarmonizeTool() {
                 </div>
             </div>
             <div class="toggles">
-                <label class="toggle-label"><input type="checkbox" id="harm-sevenths"> use 7th chords</label>
+                <label class="toggle-label"><input type="checkbox" id="harm-sevenths"> include 7th chords</label>
             </div>
             <div class="actions">
                 <button type="button" class="btn btn-primary" id="btn-run">harmonize</button>
@@ -1432,7 +1538,8 @@ function renderNegativeTool() {
         try {
             const data = await postJson('/api/negative', {
                 input: inp.value,
-                key: rootSel.value + ' ' + modeSel.value
+                key: rootSel.value + ' ' + modeSel.value,
+                include_svg: true
             });
             const html = `
                 <div class="summary-row">
@@ -1452,7 +1559,7 @@ function renderNegativeTool() {
                     </div>
                 </div>
             `;
-            showResult(html, data);
+            showResult(html, data, data.svg);
         } catch (e) { showError(e.message); }
     }
 
@@ -1526,13 +1633,17 @@ function renderModulateTool() {
                 picardy: pic.checked,
                 all_24: all24.checked
             });
+            const plrLabel = data.plr ? `; ${data.plr.label}` : '';
+            const cleanSmoothness = plrLabel && data.smoothness.endsWith(plrLabel)
+                ? data.smoothness.slice(0, -plrLabel.length)
+                : data.smoothness;
             let html = `<div class="summary-row">
                 <span class="summary-item"><strong>${esc(data.start_key)} &rarr; ${esc(data.end_key)}</strong></span>
                 <span class="summary-item">smoothness: ${data.smoothness_score.toFixed(2)}</span>
                 <span class="summary-item">common tones: ${data.common_tone_count}</span>
-                ${data.plr ? `<span class="summary-item">PLR: ${esc(data.plr.word)}</span>` : ''}
+                ${data.plr ? `<span class="summary-item">PLR: ${esc(data.plr.label)}</span>` : ''}
             </div>
-            <p style="margin:0 0 12px;color:var(--muted);font-size:14px;">${esc(data.smoothness)}</p>
+            <p style="margin:0 0 12px;color:var(--muted);font-size:14px;">${esc(cleanSmoothness)}</p>
             <div class="summary-row">
                 <span class="summary-item"><strong>V7:</strong> ${esc(data.target_v7.name)} (${esc(data.target_v7.spelling)})</span>
                 <span class="summary-item"><strong>tritone sub bII7:</strong> ${esc(data.tritone_sub_v7.name)} (${esc(data.tritone_sub_v7.spelling)})</span>

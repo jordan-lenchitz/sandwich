@@ -55,6 +55,7 @@ QUALITIES: dict[str, tuple[int, ...]] = {
     "aug7":      (0, 4, 8, 10),
     "7sus4":     (0, 5, 7, 10),
     "7sus2":     (0, 2, 7, 10),
+    "maj7sus4":  (0, 5, 7, 11),
     "6":         (0, 4, 7, 9),
     "m6":        (0, 3, 7, 9),
     "add9":      (0, 4, 7, 2),
@@ -103,6 +104,7 @@ QUALITY_DEGREES: dict[str, tuple[int, ...]] = {
     "aug7":      (0, 2, 4, 6),
     "7sus4":     (0, 3, 4, 6),
     "7sus2":     (0, 1, 4, 6),
+    "maj7sus4":  (0, 3, 4, 6),
     "6":         (0, 2, 4, 5),
     "m6":        (0, 2, 4, 5),
     "add9":      (0, 2, 4, 1),
@@ -447,6 +449,37 @@ def spell_midi_pitch(midi_pitch: int, spelled_pc: str) -> str:
     return f"{s}{octave}"
 
 
+_NATURAL_LETTER_PCS: dict[str, int] = {
+    "c": 0, "d": 2, "e": 4, "f": 5, "g": 7, "a": 9, "b": 11,
+}
+
+
+def spelled_to_midi(name: str, octave: int) -> int:
+    """
+    Convert a spelled pitch name (e.g. 'cb', 'b#', 'f#', 'cbb', 'bx') and scientific
+    pitch octave into a MIDI note number. Exact inverse of spell_midi_pitch across the
+    B/C octave boundary (e.g. cb4 -> 59, b#3 -> 60, cbb4 -> 58, bx3 -> 61).
+    """
+    s = name.strip().lower()
+    if not s or s[0] not in _NATURAL_LETTER_PCS:
+        raise ValueError(f"Invalid pitch name for MIDI conversion: {name!r}")
+    nat_pc = _NATURAL_LETTER_PCS[s[0]]
+    acc_str = s[1:]
+    if acc_str == "":
+        acc = 0
+    elif acc_str == "#":
+        acc = 1
+    elif acc_str in ("x", "##"):
+        acc = 2
+    elif acc_str == "b":
+        acc = -1
+    elif acc_str == "bb":
+        acc = -2
+    else:
+        raise ValueError(f"Invalid accidental in pitch name: {name!r}")
+    return nat_pc + acc + 12 * (int(octave) + 1)
+
+
 def chord_spelling_map(spelling: Optional[str]) -> dict[int, str]:
     """Parse a space-separated chord spelling string (e.g. 'd f# a c') into {pc: name}."""
     if not spelling:
@@ -574,7 +607,7 @@ def infer_root(pcs: set[int]) -> int:
     exact_quality_bonus = {
         "maj": 14, "min": 14, "7": 16, "maj7": 16, "m7": 16,
         "m7b5": 15, "dim7": 14, "dim": 13, "aug": 12, "mmaj7": 15,
-        "augmaj7": 13, "aug7": 14, "7sus4": 13, "7sus2": 11,
+        "augmaj7": 13, "aug7": 14, "7sus4": 13, "7sus2": 11, "maj7sus4": 13,
         "sus4": 11, "sus2": 10, "6": 12, "m6": 12,
         "9": 16, "m9": 16, "maj9": 16, "7b9": 16, "7#9": 16,
         "7#11": 15, "7b13": 15, "maj7#11": 15,
@@ -645,6 +678,54 @@ def format_chord_symbol(
     return f"{r_name}{quality}"
 
 
+def _count_double_accidentals(spelling: str) -> int:
+    """Count pitch tokens containing double-sharps ('x'/'##') or double-flats (e.g. 'bbb', 'dbb')."""
+    count = 0
+    for tok in spelling.split():
+        low = tok.strip().lower()
+        if low.endswith("x") or low.endswith("##") or (len(low) >= 3 and low.endswith("bb")):
+            count += 1
+    return count
+
+
+def _choose_clean_chord_root_name(
+    root_pc: int,
+    quality: str,
+    prefer_sharps: bool,
+    pcs: Optional[set[int]] = None,
+) -> tuple[str, str]:
+    """
+    Pick a clean enharmonic root spelling that avoids unnecessary double-accidental
+    chord spellings when a standard enharmonic root spells cleanly:
+    - Prefer bb, eb, ab over a#, d#, g# for major/dominant/augmented/sus qualities.
+    - Prefer f#, c#, g#, d# over gb, db, ab, eb for minor/diminished/half-diminished
+      qualities whenever the sharp root produces fewer double accidentals.
+    """
+    r_name = name_pitch(root_pc, prefer_sharps=prefer_sharps)
+    alt_name = name_pitch(root_pc, prefer_sharps=not prefer_sharps)
+    spelling = spell_chord(r_name, quality, pcs)
+    if alt_name == r_name:
+        return r_name, spelling
+
+    is_minor_or_dim = (
+        (quality.startswith("m") and not quality.startswith("maj"))
+        or quality in ("dim", "dim7")
+    )
+    is_major_or_dom = not is_minor_or_dim
+
+    if prefer_sharps and is_major_or_dom and root_pc in (3, 8, 10):
+        alt_spelling = spell_chord(alt_name, quality, pcs)
+        if _count_double_accidentals(alt_spelling) < _count_double_accidentals(spelling):
+            return alt_name, alt_spelling
+
+    if (not prefer_sharps) and is_minor_or_dim and root_pc in (1, 3, 6, 8):
+        alt_spelling = spell_chord(alt_name, quality, pcs)
+        if _count_double_accidentals(alt_spelling) < _count_double_accidentals(spelling):
+            return alt_name, alt_spelling
+
+    return r_name, spelling
+
+
 def identify_chord(
     pcs: set[int],
     preferred_root: Optional[int] = None,
@@ -672,12 +753,12 @@ def identify_chord(
         rel = frozenset((p - r) % 12 for p in norm_pcs)
         q_name = _INTERVAL_TO_QUALITY.get(rel)
         if q_name is not None:
-            r_name = name_pitch(r, prefer_sharps=prefer_sharps)
+            r_name, sp = _choose_clean_chord_root_name(r, q_name, prefer_sharps, norm_pcs)
             return {
                 "root": r,
                 "quality": q_name,
-                "symbol": format_chord_symbol(r, q_name, prefer_sharps=prefer_sharps),
-                "spelling": spell_chord(r_name, q_name, norm_pcs),
+                "symbol": format_chord_symbol(r, q_name, root_name=r_name),
+                "spelling": sp,
             }
 
     # Alteration-aware fallback on inferred root
@@ -769,13 +850,13 @@ def identify_chord(
         mod_parts.extend(ext_labels.get(iv, str(iv)) for iv in extras)
         ext_suffix = "(" + ",".join(mod_parts) + ")"
 
-    r_name = name_pitch(inferred, prefer_sharps=prefer_sharps)
+    r_name, _ = _choose_clean_chord_root_name(inferred, base_q, prefer_sharps, norm_pcs)
     if base_q == "5":
         symbol = f"{r_name}5{ext_suffix}"
     elif base_q == "cluster":
         symbol = f"{r_name}[{','.join(str(iv) for iv in sorted(rel_set))}]"
     else:
-        symbol = f"{format_chord_symbol(inferred, base_q, prefer_sharps=prefer_sharps)}{ext_suffix}"
+        symbol = f"{format_chord_symbol(inferred, base_q, root_name=r_name)}{ext_suffix}"
 
     # Spell fallback pitches relative to inferred root in tertian order instead of flat-only PC order
     ordered_ivs: list[tuple[int, int]] = [(0, 0)]
@@ -909,8 +990,9 @@ def detect_key(
 
     is_unique_open_collection = (
         len(norm_pitches) == len(unique_pcs)
-        and len(norm_pitches) >= 4
+        and len(norm_pitches) >= 3
         and first_pc != last_pc
+        and lt_resolutions.get(last_pc, 0) == 0
     )
 
     for root, scale_name, scale_pcs, tonic_triad, rot_z, prior in _SCALE_TABLE:
@@ -1691,7 +1773,8 @@ def suggest_modulation(
     if effective_ct >= 6:
         smoothness = f"maximally smooth; {exchange_type}"
     elif len(common_tones) <= 2 and extra_common_tones:
-        smoothness = f"bridged minimal overlap via {', '.join(x['source'] for x in extra_common_tones)}"
+        clean_sources = [x["source"].replace(" (#3)", "").replace(" (#7)", "") for x in extra_common_tones]
+        smoothness = f"bridged minimal overlap via {', '.join(clean_sources)}"
     elif effective_ct >= 4:
         smoothness = f"moderately smooth; {exchange_type}"
     elif len(common_tones) <= 2:
@@ -1939,19 +2022,59 @@ def harmonize(
             (k for k in best_keys if len(SCALES.get(k["scale"], ())) == 7),
             best_keys[0],
         )
-        best_key = {
-            **best_key,
-            "root_name": best_key["name"].split()[0].lower(),
-        }
+        root_tok = best_key["name"].split()[0]
+        # Auto-detected harmonic_minor harmonizes cleanly in natural_minor, whose palette
+        # already includes harmonic-minor V/V7 and vii°/vii°7 without forcing tonic mmaj7.
+        if best_key["scale"] == "harmonic_minor":
+            best_key = {
+                **best_key,
+                "scale": "natural_minor",
+                "name": f"{root_tok} minor",
+                "root_name": root_tok.lower(),
+            }
+        else:
+            best_key = {
+                **best_key,
+                "root_name": root_tok.lower(),
+            }
         prefer_sharps = key_prefers_sharps(best_key["root"], best_key["scale"], best_key.get("root_name"))
 
-    palette = _build_harmonization_palette(
-        best_key["root"],
-        best_key["scale"],
-        prefer_sharps=prefer_sharps,
-        include_sevenths=include_sevenths,
-        root_name=best_key.get("root_name"),
-    )
+    if include_sevenths:
+        triad_palette = _build_harmonization_palette(
+            best_key["root"],
+            best_key["scale"],
+            prefer_sharps=prefer_sharps,
+            include_sevenths=False,
+            root_name=best_key.get("root_name"),
+        )
+        seventh_palette = _build_harmonization_palette(
+            best_key["root"],
+            best_key["scale"],
+            prefer_sharps=prefer_sharps,
+            include_sevenths=True,
+            root_name=best_key.get("root_name"),
+        )
+        seen_pal: set[tuple[str, frozenset[int]]] = set()
+        palette = []
+        for c in triad_palette + seventh_palette:
+            pk = (c["roman"], frozenset(c["pcs"]))
+            if pk not in seen_pal:
+                seen_pal.add(pk)
+                palette.append({
+                    **c,
+                    "is_seventh": len(c["pcs"]) >= 4 and not c["roman"].startswith("V7/"),
+                })
+    else:
+        palette = [
+            {**c, "is_seventh": False}
+            for c in _build_harmonization_palette(
+                best_key["root"],
+                best_key["scale"],
+                prefer_sharps=prefer_sharps,
+                include_sevenths=False,
+                root_name=best_key.get("root_name"),
+            )
+        ]
     diatonic_only = [c for c in palette if not c.get("chromatic")]
     scale_pcs = {(best_key["root"] + iv) % 12 for iv in SCALES.get(best_key["scale"], SCALES["major"])}
 
@@ -1977,12 +2100,13 @@ def harmonize(
         npc = note["pc"] % 12
         deg = c["degree"]
         is_chrom = c.get("chromatic", False)
+        is_7th = c.get("is_seventh", False)
         is_major_v_in_minor = best_key["scale"] == "natural_minor" and c["roman"] in ("V", "V7")
         s = 0.0
 
         # Chord-tone membership
+        rel_iv = (npc - c["root"]) % 12
         if npc in c["pcs"]:
-            rel_iv = (npc - c["root"]) % 12
             if rel_iv == 0:
                 s += 1.5
             elif rel_iv in (3, 4):
@@ -2000,6 +2124,27 @@ def harmonize(
                 s += 1.8
             else:
                 s -= 3.8
+
+        # Musical seventh-chord placement when include_sevenths is enabled:
+        # keep opening/closing tonic beats grounded on clean triads while welcoming V7,
+        # predominant ii7/iiø7, and melody-motivated color 7ths on interior/cadential beats.
+        if is_7th:
+            melody_is_7th = rel_iv in (9, 10, 11) and npc in c["pcs"]
+            if idx == 0 or (idx == total_notes - 1 and total_notes > 1):
+                if not melody_is_7th:
+                    s -= 1.2
+            elif c["roman"] == "V7":
+                s += 0.55 if (idx == total_notes - 2 or melody_is_7th) else 0.25
+            elif c["roman"] == "vii°7":
+                s += 0.30 if idx == total_notes - 2 else -0.35
+            elif deg == 7:
+                s -= 0.70
+            elif deg == 2:
+                s += 0.35 if melody_is_7th else 0.15
+            elif melody_is_7th:
+                s += 0.10
+            else:
+                s -= 0.45
 
         # Phrase position & cadential planning
         if idx == 0:
@@ -2048,13 +2193,20 @@ def harmonize(
         is_subbeat = prev_dur < 1.0 and same_beat
         if same_chord:
             if is_subbeat:
-                s += 1.6  # Keep arpeggios/eighth-note figures on one clean harmony
+                s += 2.2 if include_sevenths else 1.6
             else:
                 s -= 1.8  # Encourage harmonic movement on new beats
         elif is_subbeat:
-            s -= 0.4
+            s -= 0.6 if include_sevenths else 0.4
 
         if not same_chord:
+            # Discourage trivial same-root triad <-> 7th wobble (except V -> V7 intensification)
+            if include_sevenths and prev_c["root"] == curr_c["root"] and prev_c["degree"] == curr_c["degree"]:
+                if prev_c["roman"] == "V" and curr_c["roman"] == "V7":
+                    s += 0.3
+                else:
+                    s -= 1.2
+
             p_func = _chord_function_group(prev_c)
             c_func = _chord_function_group(curr_c)
 
@@ -2075,6 +2227,8 @@ def harmonize(
             root_motion = (curr_c["root"] - prev_c["root"]) % 12
             if root_motion == 5:  # down a 5th (ii->V, V->I, vi->ii)
                 s += 1.6
+                if prev_c.get("is_seventh") and curr_c["degree"] in (1, 5):
+                    s += 0.55
             elif root_motion in (2, 9):  # up a 2nd (IV->V, V->vi) or down a minor 3rd (I->vi)
                 s += 0.8
 
@@ -2231,7 +2385,10 @@ def analyze_negative_harmony(notes: list[dict], key_info: dict) -> dict:
 
     if has_octaves:
         midi_notes = [
-            (n["pc"] % 12) + 12 * ((int(n["octave"]) if n.get("octave") is not None else 4) + 1)
+            spelled_to_midi(
+                str(n.get("name", name_pitch(n["pc"] % 12))),
+                int(n["octave"]) if n.get("octave") is not None else 4,
+            )
             for n in notes
         ]
         neg_midis = negative_transform_midi(midi_notes, root)
@@ -2461,6 +2618,163 @@ def _parallel_perfect_penalty(prev_v: list[int], next_v: list[int]) -> float:
             elif iv_prev == 0 and iv_next == 0:
                 penalty += 8.0  # Parallel 8ve/unison
     return penalty
+
+
+def midi_to_bass_midi(pc: int) -> int:
+    """Place a bass pitch class comfortably inside bass clef (F2=41 .. E3=52)."""
+    m = (pc % 12) + 36  # C2..B2
+    if m < 41:
+        m += 12  # F2..E3 (at most 1 ledger line below bass staff)
+    return m
+
+
+def _rh_span_penalty(notes: list[int], max_span: int = 14) -> float:
+    """
+    Keep right-hand voicings comfortable for keyboard:
+    - <= 12 semitones (up to an octave): 0 penalty
+    - 13..14 semitones (rare 9th reach): strong penalty so it only appears when needed
+    - > max_span: prohibitive penalty
+    """
+    if len(notes) < 2:
+        return 0.0
+    span = notes[-1] - notes[0]
+    if span <= 12:
+        return 0.0
+    if span <= max_span:
+        return 22.0 * (span - 12)
+    return 400.0 * (span - max_span) + 44.0
+
+
+def voice_keyboard_bar(
+    pcs: set[int],
+    root: int,
+    bass_pc: Optional[int] = None,
+    prev_rh: Optional[list[int]] = None,
+    style: str = "smooth",
+    low_rh: int = 56,
+    high_rh: int = 80,
+    center_rh: Optional[float] = None,
+    max_rh_span: int = 14,
+) -> tuple[list[int], list[int]]:
+    """
+    Build a two-hand keyboard grand-staff voicing (lh_midis, rh_midis):
+    - LH gets the bass note (chord root or explicit slash/pedal bass) in bass clef (F2..E3).
+    - Cardinality rule:
+        * Chords with 4+ unique pitch classes (including slash chords): ZERO doublings!
+          The bass pitch class is excluded from RH so every pitch class appears once.
+        * Triads (exactly 3 unique pitch classes): root is doubled (LH plays bass root,
+          RH voices the full 3-note triad cleanly).
+    - RH is voiced cleanly in treble register [low_rh, high_rh] (centered gently around
+      center_rh so contrasting sections can lift/dip register smoothly) with span <= 12
+      strongly preferred (up to 14 allowed only rarely) and smooth bar-to-bar voice leading
+      without per-bar octave cliffs.
+    """
+    norm_pcs = {p % 12 for p in pcs}
+    if not norm_pcs:
+        return [], []
+
+    chord_root = root % 12
+    actual_bass = (bass_pc % 12) if bass_pc is not None else chord_root
+    bass_midi = midi_to_bass_midi(actual_bass)
+    lh = [bass_midi]
+
+    all_unique = norm_pcs | {actual_bass}
+    if len(all_unique) == 3:
+        # Triads (and only triads) double the root for full keyboard texture
+        upper_pcs = set(norm_pcs)
+    else:
+        # 4+ note chords (and dyads): strictly zero doublings
+        upper_pcs = norm_pcs - {actual_bass}
+        if not upper_pcs:
+            return lh, []
+
+    upper_list = sorted(upper_pcs)
+    n = len(upper_list)
+    center = float(center_rh) if center_rh is not None else (0.5 * (low_rh + high_rh))
+
+    # Enumerate playable RH candidates across treble octaves (close + compact drop-2 + tertian)
+    min_oct = max(0, (low_rh // 12) - 1)
+    max_oct = min(9, (high_rh // 12) + 1)
+    candidates: set[tuple[int, ...]] = set()
+
+    for midi_oct in range(min_oct, max_oct + 1):
+        for i in range(n):
+            first_pc = upper_list[i]
+            first_midi = first_pc + 12 * midi_oct
+            inv = [first_midi + ((upper_list[(i + j) % n] - first_pc) % 12) for j in range(n)]
+            candidates.add(tuple(sorted(inv)))
+            if n >= 3:
+                d2 = _apply_drop_style(inv, "drop2")
+                if d2[-1] - d2[0] <= max_rh_span:
+                    candidates.add(tuple(d2))
+
+    # Include tertian stack from lowest/inferred upper root for 4-5 note extended upper structures
+    upper_root = infer_root(upper_pcs)
+    tertian = _tertian_stack_intervals(upper_pcs, upper_root)
+    for midi_oct in range(min_oct, max_oct + 1):
+        base = upper_root + 12 * midi_oct
+        tv = tuple(sorted(base + iv for iv in tertian))
+        if tv[-1] - tv[0] <= max_rh_span:
+            candidates.add(tv)
+
+    # For drop2 / drop3 styles on 4+ RH notes, allow an open two-hand spread (lowest upper note
+    # moves into LH if LH span <= 12) while strictly preserving zero doublings.
+    if style in ("drop2", "drop3") and n >= 4:
+        base_rh = voice_keyboard_bar(
+            pcs, root, bass_pc=actual_bass, prev_rh=prev_rh, style="closed",
+            low_rh=low_rh, high_rh=high_rh, center_rh=center, max_rh_span=max_rh_span,
+        )[1]
+        if len(base_rh) >= 4:
+            drop_idx = -2 if style == "drop2" else -3
+            dropped = base_rh[drop_idx] - 12
+            rem_rh = [m for i, m in enumerate(base_rh) if i != (len(base_rh) + drop_idx)]
+            if bass_midi < dropped <= bass_midi + 12 and (dropped - bass_midi) >= 3:
+                return sorted([bass_midi, dropped]), sorted(rem_rh)
+
+    # Score candidates according to requested style
+    sorted_prev = sorted(prev_rh) if (style == "smooth" and prev_rh) else []
+    m_prev = len(sorted_prev)
+    best_rh: list[int] = []
+    best_score = float("inf")
+
+    for cand_tup in candidates:
+        cand = list(cand_tup)
+        oob = sum(max(0, low_rh - p) + max(0, p - high_rh) for p in cand)
+        span_pen = _rh_span_penalty(cand, max_span=max_rh_span)
+
+        # Penalize semitone clusters inside RH
+        cluster_pen = sum(3.5 for a, b in zip(cand, cand[1:], strict=False) if b - a == 1)
+
+        if sorted_prev:
+            if m_prev == n:
+                l1 = sum(abs(sorted_prev[k] - cand[k]) for k in range(n))
+                l2 = sum((sorted_prev[k] - cand[k]) ** 2 for k in range(n))
+                common_held = sum(1 for k in range(n) if sorted_prev[k] == cand[k])
+                vl_dist = (1.6 * l1) + (0.45 * l2) - (0.7 * common_held)
+                vl_dist += _parallel_perfect_penalty(sorted_prev, cand)
+            else:
+                dist_fwd = sum(min(abs(p - q) for q in sorted_prev) for p in cand)
+                dist_bwd = sum(min(abs(q - p) for q in cand) for p in sorted_prev)
+                # Anchor overall register centroid so cardinality changes never leap wildly
+                prev_avg = sum(sorted_prev) / m_prev
+                cand_avg = sum(cand) / n
+                vl_dist = 1.5 * (dist_fwd + dist_bwd) + 1.4 * abs(cand_avg - prev_avg)
+        else:
+            vl_dist = 0.0
+            if style == "closed":
+                vl_dist += 0.6 * (cand[-1] - cand[0])
+            elif style in ("drop2", "drop3"):
+                span = cand[-1] - cand[0]
+                vl_dist += abs(span - 11.0) * 0.8
+
+        avg_c = sum(cand) / n
+        center_pull = 0.10 * ((avg_c - center) ** 2) if not sorted_prev else 0.055 * ((avg_c - center) ** 2)
+        score = (oob * 500.0) + span_pen + cluster_pen + vl_dist + center_pull
+        if score < best_score:
+            best_score = score
+            best_rh = cand
+
+    return lh, best_rh
 
 
 def optimize_voice_leading(

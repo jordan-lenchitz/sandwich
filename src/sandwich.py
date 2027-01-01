@@ -26,20 +26,21 @@ from core import (
     detect_enharmonic_preference,
     detect_key,
     format_table,
-    generate_voicing,
     harmonize,
-    identify_chord,
     key_prefers_sharps,
     name_pitch_set,
-    name_voicing,
-    optimize_voice_leading,
     parse_key_string,
     parse_pitch_class,
     parse_vamp,
     rank_all_modulations,
     suggest_modulation,
 )
-from generator import generate_song
+from generator import build_generated_song
+from notation import (
+    emit_svg_output,
+    render_generate_svg,
+    render_negative_svg,
+)
 
 ALLOWED_SUBCOMMANDS = (
     "parse", "grid", "subs", "key", "harmonize",
@@ -86,6 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     subs_parser.add_argument("--label", help="Optional label")
     subs_parser.add_argument("--top", type=int, default=10, help="Number of candidates")
     subs_parser.add_argument("--all-qualities", action="store_true", help="Include triads, 7ths, 9ths, and shells")
+    subs_parser.add_argument("--svg", default=None, metavar="PATH", help="Write keyboard grand-staff SVG to PATH (or '-' for stdout)")
     subs_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     # Key subcommand
@@ -107,12 +109,14 @@ def build_parser() -> argparse.ArgumentParser:
     gen_parser.add_argument("--form", default="ABAB", help="Song form (e.g. ABACADA)")
     gen_parser.add_argument("--voicing", choices=["closed", "drop2", "drop3", "smooth"], help="Voicing style")
     gen_parser.add_argument("--seed", type=int, default=None, help="Optional random seed for reproducible output")
+    gen_parser.add_argument("--svg", default=None, metavar="PATH", help="Write keyboard grand-staff SVG to PATH (or '-' for stdout)")
     gen_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     # Negative subcommand
     neg_parser = subparsers.add_parser("negative", help="Perform negative harmony reflection")
     neg_parser.add_argument("input", help="Pitches (space or comma separated) or melody text")
     neg_parser.add_argument("--key", required=True, help="Key root or key string (e.g. C, 'C major', 'a minor', Eb)")
+    neg_parser.add_argument("--svg", default=None, metavar="PATH", help="Write keyboard grand-staff SVG to PATH (or '-' for stdout)")
     neg_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     # Modulate subcommand
@@ -149,7 +153,7 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
         return section_grid.run_from_args(args)
 
     elif args.command == "subs":
-        return tritone_subs.run_from_args(args)
+        return tritone_subs.run_from_args(args, allow_files=allow_files)
 
     elif args.command == "key":
         try:
@@ -213,73 +217,44 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
             raw_tokens = [t for t in args.vamp.replace("|", " ").replace(",", " ").split() if t.strip()]
             pref = detect_enharmonic_preference(raw_tokens)
             prefer_sharps = bool(pref) if pref is not None else False
-            song = generate_song(vamp_pcs, args.form, seed=args.seed)
+            built = build_generated_song(
+                vamp_pcs,
+                args.form,
+                prefer_sharps=prefer_sharps,
+                voicing_style=args.voicing or None,
+                seed=args.seed,
+            )
+            out_sections = built["sections"]
+
+            svg_dest = getattr(args, "svg", None)
+            if svg_dest:
+                svg_str = render_generate_svg(out_sections, form=built["form"], standalone=True)
+                out_svg = emit_svg_output(svg_str, svg_dest, allow_files=allow_files)
+                if out_svg is not None:
+                    print(out_svg, end="")
+                    return 0
+                print(f"Wrote SVG notation to {svg_dest}")
 
             if getattr(args, "as_json", False):
-                prev_voicing: list[int] = []
-                out_sections = []
-                for entry in song:
-                    bars = []
-                    for i, chord_pcs in enumerate(entry["vamp"]):
-                        info = identify_chord(chord_pcs, prefer_sharps=prefer_sharps)
-                        if args.voicing == "smooth":
-                            voicing = optimize_voice_leading(prev_voicing, chord_pcs, root=info["root"])
-                        elif args.voicing:
-                            voicing = generate_voicing(chord_pcs, style=args.voicing, root=info["root"])
-                        else:
-                            voicing = None
-                        if voicing:
-                            prev_voicing = voicing
-                        bars.append({
-                            "bar": i + 1,
-                            "symbol": info["symbol"],
-                            "spelling": info.get("spelling") or name_pitch_set(chord_pcs, prefer_sharps=prefer_sharps),
-                            "pcs": sorted(chord_pcs),
-                            "voicing": voicing,
-                            "voicing_name": name_voicing(voicing, prefer_sharps=prefer_sharps, spelling=info.get("spelling")) if voicing else None,
-                        })
-                    out_sections.append({
-                        "section": entry["section"],
-                        "rules": entry["rules"],
-                        "bars": bars,
-                    })
-                print(json.dumps({
-                    "form": args.form.upper(),
-                    "voicing": args.voicing,
-                    "seed": args.seed,
-                    "sections": out_sections,
-                }, indent=2))
+                print(json.dumps(built, indent=2))
                 return 0
 
-            print(f"Generated Song: {args.form.upper()}")
+            print(f"Generated Song: {built['form']} (seed: {built['seed']})")
             if args.voicing:
                 print(f"Voicing Style: {args.voicing}")
             print()
 
-            prev_voicing = []
-            for entry in song:
-                print(f"Section {entry['section']} ({', '.join(entry['rules'])})")
+            for sec in out_sections:
+                print(f"Section {sec['section']} ({', '.join(sec['rules'])})")
                 cols = ["Bar", "Chord", "Pitches"]
                 if args.voicing:
                     cols.append("Voicing")
 
                 rows = []
-                for i, chord_pcs in enumerate(entry["vamp"]):
-                    info = identify_chord(chord_pcs, prefer_sharps=prefer_sharps)
-                    pitches_str = info.get("spelling") or name_pitch_set(chord_pcs, prefer_sharps=prefer_sharps)
-                    row = [f"{i + 1}", info["symbol"], pitches_str]
-
-                    if args.voicing == "smooth":
-                        voicing = optimize_voice_leading(prev_voicing, chord_pcs, root=info["root"])
-                    elif args.voicing:
-                        voicing = generate_voicing(chord_pcs, style=args.voicing, root=info["root"])
-                    else:
-                        voicing = None
-
-                    if voicing:
-                        prev_voicing = voicing
-                        row.append(name_voicing(voicing, prefer_sharps=prefer_sharps, spelling=info.get("spelling")))
-
+                for b in sec["bars"]:
+                    row = [f"{b['bar']}", b["symbol"], b["spelling"]]
+                    if args.voicing:
+                        row.append(b["voicing_name"] or "")
                     rows.append(row)
 
                 print(format_table(cols, rows, right_align={0}))
@@ -297,6 +272,15 @@ def dispatch(args: argparse.Namespace, allow_files: bool = True) -> int:
                 raise ValueError("no pitches found in input")
 
             res = analyze_negative_harmony(notes, key_info)
+
+            svg_dest = getattr(args, "svg", None)
+            if svg_dest:
+                svg_str = render_negative_svg(res, standalone=True)
+                out_svg = emit_svg_output(svg_str, svg_dest, allow_files=allow_files)
+                if out_svg is not None:
+                    print(out_svg, end="")
+                    return 0
+                print(f"Wrote SVG notation to {svg_dest}")
 
             if getattr(args, "as_json", False):
                 print(json.dumps(res, indent=2))

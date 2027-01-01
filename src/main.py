@@ -29,19 +29,15 @@ from core import (
     analyze_negative_harmony,
     detect_enharmonic_preference,
     detect_key,
-    generate_voicing,
     harmonize,
-    identify_chord,
-    name_pitch_set,
-    name_voicing,
-    optimize_voice_leading,
     parse_key_string,
     parse_pitch_class,
     parse_vamp,
     rank_all_modulations,
     suggest_modulation,
 )
-from generator import generate_song
+from generator import build_generated_song
+from notation import render_generate_svg, render_negative_svg, render_subs_svg
 from sandwich import ALLOWED_SUBCOMMANDS, MAX_COMMAND_LENGTH, execute_command
 from web_ui import WORKBENCH_HTML
 
@@ -179,6 +175,7 @@ class SubsRequest(BaseModel):
     target: Optional[str] = Field(default=None, max_length=16)
     top: int = Field(default=10, ge=1, le=50)
     all_qualities: bool = False
+    include_svg: bool = False
 
 
 class HarmonizeRequest(BaseModel):
@@ -191,6 +188,7 @@ class HarmonizeRequest(BaseModel):
 class NegativeRequest(BaseModel):
     input: str = Field(..., max_length=2000)
     key: str = Field(..., max_length=64)
+    include_svg: bool = False
 
 
 class GridRequest(BaseModel):
@@ -209,6 +207,7 @@ class GenerateRequest(BaseModel):
     form: str = Field(default="ABACA", max_length=64)
     voicing: Optional[str] = Field(default=None, max_length=16)
     seed: Optional[int] = None
+    include_svg: bool = False
 
 
 class ParseRequest(BaseModel):
@@ -333,12 +332,19 @@ async def api_subs(req: SubsRequest):
         if req.root and req.quality:
             r = parse_pitch_class(req.root)
             pcs = set(tritone_subs.chord_pitches(r, req.quality))
-            prefer_sharps = "#" in req.root or "x" in req.root.lower()
+            root_low = req.root.strip().lower()
+            if "#" in root_low or "x" in root_low:
+                prefer_sharps: Optional[bool] = True
+            elif len(root_low) > 1 and "b" in root_low[1:]:
+                prefer_sharps = False
+            else:
+                prefer_sharps = None
             analysis = tritone_subs.analyze_tritone_subs(
                 pcs,
                 orig_root=r,
                 all_qualities=req.all_qualities,
                 target_root=target_root,
+                target_name=req.target,
                 prefer_sharps=prefer_sharps,
                 top_n=req.top,
             )
@@ -350,16 +356,20 @@ async def api_subs(req: SubsRequest):
                 pcs,
                 all_qualities=req.all_qualities,
                 target_root=target_root,
-                prefer_sharps=bool(pref) if pref is not None else False,
+                target_name=req.target,
+                prefer_sharps=pref,
                 top_n=req.top,
             )
         else:
             raise ValueError("Provide either pitches or root + quality")
 
-        return {
+        payload = {
             **analysis,
             "candidates": [{k: v for k, v in c.items() if k != "pcs"} for c in analysis["candidates"]],
         }
+        if req.include_svg:
+            payload["svg"] = render_subs_svg(payload, standalone=False, max_candidates=min(req.top, 7))
+        return payload
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -392,7 +402,7 @@ async def api_negative(req: NegativeRequest):
         if not notes:
             raise ValueError("No pitches found in input")
         res = analyze_negative_harmony(notes, key_info)
-        return {
+        payload = {
             "key": res["key"],
             "root": res["root"],
             "axis": res["axis"],
@@ -407,6 +417,9 @@ async def api_negative(req: NegativeRequest):
                 "chord": res["negative"]["chord"],
             },
         }
+        if req.include_svg:
+            payload["svg"] = render_negative_svg(res, standalone=False)
+        return payload
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -437,33 +450,16 @@ async def api_generate(req: GenerateRequest):
         raw_tokens = [t for t in req.vamp.replace("|", " ").replace(",", " ").split() if t.strip()]
         pref = detect_enharmonic_preference(raw_tokens)
         prefer_sharps = bool(pref) if pref is not None else False
-        song = generate_song(vamp_pcs, req.form, seed=req.seed)
-
-        voicing_style = req.voicing or None
-        prev_voicing: list[int] = []
-        sections = []
-        for entry in song:
-            bars = []
-            for idx, chord_pcs in enumerate(entry["vamp"]):
-                info = identify_chord(chord_pcs, prefer_sharps=prefer_sharps)
-                if voicing_style == "smooth":
-                    v = optimize_voice_leading(prev_voicing, chord_pcs, root=info["root"])
-                elif voicing_style:
-                    v = generate_voicing(chord_pcs, style=voicing_style, root=info["root"])
-                else:
-                    v = None
-                if v:
-                    prev_voicing = v
-                bars.append({
-                    "bar": idx + 1,
-                    "symbol": info["symbol"],
-                    "spelling": info.get("spelling") or name_pitch_set(chord_pcs, prefer_sharps=prefer_sharps),
-                    "pcs": sorted(chord_pcs),
-                    "voicing": v,
-                    "voicing_name": name_voicing(v, prefer_sharps=prefer_sharps, spelling=info.get("spelling")) if v else None,
-                })
-            sections.append({"section": entry["section"], "rules": entry["rules"], "bars": bars})
-        return {"form": req.form.upper(), "sections": sections}
+        payload = build_generated_song(
+            vamp_pcs,
+            req.form,
+            prefer_sharps=prefer_sharps,
+            voicing_style=req.voicing or None,
+            seed=req.seed,
+        )
+        if req.include_svg:
+            payload["svg"] = render_generate_svg(payload["sections"], form=payload["form"], standalone=False)
+        return payload
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

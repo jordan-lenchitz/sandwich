@@ -4,10 +4,10 @@ run any command from the repo folder with python (windows) or python3 (macos / l
 
 ## subs
 
-finds tritone subs and other chord substitution candidates ranked by 3rd-to-7th guide-tone swap, tritone preservation, resolution pull toward an optional --target root, and common tones. also prints the related ii-V tritone-sub pair for dominant chords.
+finds tritone subs and other chord substitution candidates ranked by 3rd-to-7th guide-tone swap, tritone preservation, resolution pull toward an optional --target root, and common tones. also prints the related ii-V tritone-sub pair for dominant chords. pass --svg out.svg (or --svg -) to export keyboard grand-staff notation.
 
     python3 sandwich.py subs "g b d f" --target c
-    python3 sandwich.py subs "c e g bb" --top 5
+    python3 sandwich.py subs "c e g bb" --top 5 --svg subs.svg
     python3 sandwich.py subs --root ab --quality maj7 --all-qualities
 
 ## key
@@ -19,9 +19,9 @@ guesses likely keys and modes from a list of pitches using Krumhansl-Schmuckler 
 
 ## generate
 
-builds a multi-section progression from a vamp of chords separated by | using compatible harmonic transformation rules (tritone subs, relative key, chromatic mediant, modal mixture, secondary dominants, backdoor subs, coltrane changes, and more).
+builds a multi-section progression from a vamp of chords separated by | using compatible harmonic transformation rules (tritone subs, relative key, chromatic mediant, modal mixture, secondary dominants, backdoor subs, coltrane changes, and more). pass --svg out.svg (or --svg -) to render grand-staff keyboard notation.
 
-    python3 sandwich.py generate "ab c eb g | ab c d f | ab c eb g | ab c db f" --form ABACA --voicing drop2 --seed 7
+    python3 sandwich.py generate "ab c eb g | ab c d f | ab c eb g | ab c db f" --form ABACA --voicing drop2 --seed 7 --svg song.svg
 
 ## harmonize
 
@@ -32,10 +32,10 @@ builds a global functional harmonization for a melody using dynamic programming,
 
 ## negative
 
-reflects pitches or melodies across the tonic-dominant (minor/major third) axis of a key.
+reflects pitches or melodies across the tonic-dominant (minor/major third) axis of a key. pass --svg out.svg (or --svg -) to compare original and negative notation on a grand staff.
 
     python3 sandwich.py negative "c4 e4 g4 b4" --key "C major"
-    python3 sandwich.py negative "g4 b4 d5 f5" --key C
+    python3 sandwich.py negative "g4 b4 d5 f5" --key C --svg neg.svg
 
 ## modulate
 

@@ -37,12 +37,12 @@ QUALITY_PRIORITY = {
     "7": 0, "7#11": 1, "9": 2, "13": 3, "7b9": 4, "7#9": 5, "7b13": 6, "aug7": 7,
     "9#11": 8, "13#11": 9, "7b9#11": 10,
     "m7": 11, "m7b5": 12, "m9b5": 13, "dim7": 14, "maj7": 15, "maj7#11": 16, "mmaj7": 17,
-    "m9": 18, "maj9": 19, "maj9#11": 20, "augmaj7": 21, "7sus4": 22, "7sus2": 23,
-    "6": 24, "m6": 25, "6/9": 26, "m6/9": 27, "add9": 28, "madd9": 29,
-    "m11": 30, "m13": 31, "maj13": 32,
-    "maj": 33, "min": 34, "dim": 35, "aug": 36,
-    "sus2": 37, "sus4": 38, "quartal3": 39, "quartal4": 40,
-    "7shell": 41, "m7shell": 42, "maj7shell": 43,
+    "m9": 18, "maj9": 19, "maj9#11": 20, "augmaj7": 21, "7sus4": 22, "7sus2": 23, "maj7sus4": 24,
+    "6": 25, "m6": 26, "6/9": 27, "m6/9": 28, "add9": 29, "madd9": 30,
+    "m11": 31, "m13": 32, "maj13": 33,
+    "maj": 34, "min": 35, "dim": 36, "aug": 37,
+    "sus2": 38, "sus4": 39, "quartal3": 40, "quartal4": 41,
+    "7shell": 42, "m7shell": 43, "maj7shell": 44,
 }
 
 # Idiomatic dominant tritone-sub extensions searched by default alongside 4-note / same-size chords
@@ -111,8 +111,21 @@ for _q_name, _intervals in QUALITIES.items():
         })
 
 
-def _candidate_rank_key(c: dict) -> tuple:
+def _candidate_rank_key(c: dict, prioritize_target: bool = False) -> tuple:
     is_swap = bool(c["guide_tone_swap"])
+    if prioritize_target:
+        return (
+            -c["target_pull"],
+            -int(is_swap),
+            -c["preserved_tritones"],
+            -c["root_priority"],
+            -int(c["tritone_root"]),
+            0 if is_swap else -int(c.get("exact_size", False)),
+            QUALITY_PRIORITY.get(c["quality"], 99) if is_swap else -c["common_tones"],
+            -c["common_tones"],
+            QUALITY_PRIORITY.get(c["quality"], 99),
+            c["root"],
+        )
     return (
         -int(is_swap),
         -c["preserved_tritones"],
@@ -151,6 +164,15 @@ def generate_candidates(
     orig_guide = _guide_tone_tritone(actual_root, orig_set)
     tritone_of_root = (actual_root + 6) % 12
     tritone_of_fifth = (actual_root + 7 + 6) % 12
+
+    # When an explicit target is given that the input chord's own tritone does NOT resolve to
+    # (e.g. G7 with target E), prioritize candidates that actually pull into the requested target.
+    orig_resolves_to_target = (
+        target_root is not None
+        and orig_guide is not None
+        and (target_root % 12) in ((actual_root + 5) % 12, (actual_root - 1) % 12)
+    )
+    prioritize_target = (target_root is not None) and (not orig_resolves_to_target)
 
     # Deduplicate by (quality, pcs_frozen) choosing the functionally best root for this input!
     best_by_q_pcs: dict[tuple[str, frozenset[int]], dict] = {}
@@ -227,7 +249,7 @@ def generate_candidates(
             "quality": q,
             "pcs": set(pcs_frozen),
             "common_tones": len(orig_frozen & pcs_frozen),
-            "exact_size": len(pcs_frozen) == orig_size,
+            "exact_size": len(pcs_frozen) == orig_size and not q.endswith("shell"),
             "preserved_tritones": preserved,
             "guide_tone_swap": guide_swap,
             "target_pull": target_pull,
@@ -237,14 +259,14 @@ def generate_candidates(
 
         dedup_key = (q, pcs_frozen)
         prev = best_by_q_pcs.get(dedup_key)
-        if prev is None or _candidate_rank_key(cand) < _candidate_rank_key(prev):
+        if prev is None or _candidate_rank_key(cand, prioritize_target) < _candidate_rank_key(prev, prioritize_target):
             best_by_q_pcs[dedup_key] = cand
 
     return list(best_by_q_pcs.values())
 
 
-def rank_candidates(cands: list[dict]) -> list[dict]:
-    return sorted(cands, key=_candidate_rank_key)
+def rank_candidates(cands: list[dict], prioritize_target: bool = False) -> list[dict]:
+    return sorted(cands, key=lambda c: _candidate_rank_key(c, prioritize_target=prioritize_target))
 
 
 def analyze_tritone_subs(
@@ -253,16 +275,25 @@ def analyze_tritone_subs(
     orig_root: Optional[int] = None,
     all_qualities: bool = False,
     target_root: Optional[int] = None,
-    prefer_sharps: bool = False,
+    target_name: Optional[str] = None,
+    prefer_sharps: Optional[bool] = None,
     top_n: int = 10,
 ) -> dict:
     """Return structured tritone-substitution analysis for CLI and web API."""
     norm_pcs = {p % 12 for p in orig_pcs}
-    info = identify_chord(norm_pcs, preferred_root=orig_root, prefer_sharps=prefer_sharps)
+    resolved_prefer_sharps = bool(prefer_sharps) if prefer_sharps is not None else False
+    info = identify_chord(norm_pcs, preferred_root=orig_root, prefer_sharps=resolved_prefer_sharps)
     actual_root = (orig_root % 12) if orig_root is not None else info["root"]
     label = orig_label or info["symbol"]
 
     orig_guide = _guide_tone_tritone(actual_root, norm_pcs)
+    orig_resolves_to_target = (
+        target_root is not None
+        and orig_guide is not None
+        and (target_root % 12) in ((actual_root + 5) % 12, (actual_root - 1) % 12)
+    )
+    prioritize_target = (target_root is not None) and (not orig_resolves_to_target)
+
     cands = rank_candidates(
         generate_candidates(
             norm_pcs,
@@ -270,41 +301,75 @@ def analyze_tritone_subs(
             orig_root=actual_root,
             all_qualities=all_qualities,
             target_root=target_root,
-            prefer_sharps=prefer_sharps,
-        )
+            prefer_sharps=resolved_prefer_sharps,
+        ),
+        prioritize_target=prioritize_target,
     )
 
     # Related ii-V tritone substitution hint when input has a dominant 3rd-7th tritone
+    # and target_root (if provided) matches either V7->I or bII7->I resolution.
     ii_v_pair = None
     if orig_guide is not None:
-        sub_root = (actual_root + 6) % 12
-        rel_ii_orig = (actual_root + 7) % 12
-        rel_ii_sub = (sub_root + 7) % 12
-        resolved_tonic = (actual_root + 5) % 12
-        tonic_sharps = prefer_sharps if resolved_tonic == 6 else key_prefers_sharps(resolved_tonic, "major")
-        orig_root_name = name_pitch(actual_root, prefer_sharps=prefer_sharps or tonic_sharps)
-        rel_ii_orig_name = get_spelled_pitch(orig_root_name, 4, rel_ii_orig)
-        if len(rel_ii_orig_name) > 2:
-            rel_ii_orig_name = name_pitch(rel_ii_orig, prefer_sharps=tonic_sharps)
-        sub_root_name = name_pitch(sub_root, prefer_sharps=False)
-        rel_ii_sub_name = get_spelled_pitch(sub_root_name, 4, rel_ii_sub)
-        if len(rel_ii_sub_name) > 2:
-            rel_ii_sub_name = name_pitch(rel_ii_sub, prefer_sharps=False)
-        tonic_name = name_pitch(resolved_tonic, prefer_sharps=tonic_sharps)
-        ii_v_pair = {
-            "original_ii_v": (
-                f"{format_chord_symbol(rel_ii_orig, 'm7', root_name=rel_ii_orig_name)} -> "
-                f"{format_chord_symbol(actual_root, '7', root_name=orig_root_name)} -> {tonic_name}"
-            ),
-            "tritone_ii_v": (
-                f"{format_chord_symbol(rel_ii_sub, 'm7', root_name=rel_ii_sub_name)} -> "
-                f"{format_chord_symbol(sub_root, '7', root_name=sub_root_name)} -> {tonic_name}"
-            ),
-            "shared_guide_tones": [
-                get_spelled_pitch(orig_root_name, 2, (actual_root + 4) % 12),
-                get_spelled_pitch(orig_root_name, 6, (actual_root + 10) % 12),
-            ],
-        }
+        v_tonic = (actual_root + 5) % 12
+        b2_tonic = (actual_root - 1) % 12
+        resolved_tonic: Optional[int] = None
+        if target_root is None or (target_root % 12) == v_tonic:
+            resolved_tonic = v_tonic
+        elif (target_root % 12) == b2_tonic:
+            resolved_tonic = b2_tonic
+
+        if resolved_tonic is not None:
+            sub_root = (actual_root + 6) % 12
+            rel_ii_orig = (actual_root + 7) % 12
+            rel_ii_sub = (sub_root + 7) % 12
+
+            # Preserve explicit flat/sharp preference from input (e.g. gb7 -> dbm7 -> gb7 -> cb),
+            # while letting neutral inputs (e.g. b7 -> e) follow the resolved tonic's key signature.
+            if prefer_sharps is False:
+                tonic_sharps = False if resolved_tonic in (11, 6, 1) else key_prefers_sharps(resolved_tonic, "major")
+                orig_root_name = name_pitch(actual_root, prefer_sharps=False)
+            elif prefer_sharps is True:
+                tonic_sharps = True
+                orig_root_name = name_pitch(actual_root, prefer_sharps=True)
+            else:
+                tonic_sharps = key_prefers_sharps(resolved_tonic, "major")
+                orig_root_name = name_pitch(actual_root, prefer_sharps=tonic_sharps)
+
+            rel_ii_orig_name = get_spelled_pitch(orig_root_name, 4, rel_ii_orig)
+            if len(rel_ii_orig_name) > 2:
+                rel_ii_orig_name = name_pitch(rel_ii_orig, prefer_sharps=tonic_sharps)
+
+            sub_prefer_sharps = tonic_sharps if resolved_tonic == b2_tonic else False
+            sub_root_name = name_pitch(sub_root, prefer_sharps=sub_prefer_sharps)
+            rel_ii_sub_name = get_spelled_pitch(sub_root_name, 4, rel_ii_sub)
+            if len(rel_ii_sub_name) > 2:
+                rel_ii_sub_name = name_pitch(rel_ii_sub, prefer_sharps=sub_prefer_sharps)
+
+            if target_name and (target_root is not None) and (target_root % 12) == resolved_tonic:
+                tonic_name = target_name.strip().lower()
+            elif resolved_tonic == v_tonic:
+                tonic_name = get_spelled_pitch(orig_root_name, 3, resolved_tonic)
+                if len(tonic_name) > 2:
+                    tonic_name = name_pitch(resolved_tonic, prefer_sharps=tonic_sharps)
+            else:
+                tonic_name = get_spelled_pitch(sub_root_name, 3, resolved_tonic)
+                if len(tonic_name) > 2:
+                    tonic_name = name_pitch(resolved_tonic, prefer_sharps=tonic_sharps)
+
+            ii_v_pair = {
+                "original_ii_v": (
+                    f"{format_chord_symbol(rel_ii_orig, 'm7', root_name=rel_ii_orig_name)} -> "
+                    f"{format_chord_symbol(actual_root, '7', root_name=orig_root_name)} -> {tonic_name}"
+                ),
+                "tritone_ii_v": (
+                    f"{format_chord_symbol(rel_ii_sub, 'm7', root_name=rel_ii_sub_name)} -> "
+                    f"{format_chord_symbol(sub_root, '7', root_name=sub_root_name)} -> {tonic_name}"
+                ),
+                "shared_guide_tones": [
+                    get_spelled_pitch(orig_root_name, 2, (actual_root + 4) % 12),
+                    get_spelled_pitch(orig_root_name, 6, (actual_root + 10) % 12),
+                ],
+            }
 
     annotated = []
     for c in cands[:top_n]:
@@ -341,6 +406,14 @@ def analyze_tritone_subs(
             "notes": notes,
         })
 
+    resolved_target_name: Optional[str] = None
+    if target_root is not None:
+        if target_name and target_name.strip():
+            resolved_target_name = target_name.strip().lower()
+        else:
+            t_sharps = key_prefers_sharps(target_root % 12, "major")
+            resolved_target_name = name_pitch(target_root % 12, prefer_sharps=t_sharps)
+
     return {
         "original": {
             "label": label,
@@ -352,6 +425,7 @@ def analyze_tritone_subs(
             "internal_tritones": [sorted(t) for t in get_internal_tritones(norm_pcs)],
         },
         "target_root": target_root % 12 if target_root is not None else None,
+        "target_name": resolved_target_name,
         "ii_v_pair": ii_v_pair,
         "candidates": annotated,
     }
@@ -421,24 +495,26 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--label", default=None, help="optional human label for the original chord")
     ap.add_argument("--top", type=int, default=10, help="how many candidates to return (default 10)")
     ap.add_argument("--all-qualities", action="store_true", help="include triads, 7ths, 9ths, and shells regardless of input size")
+    ap.add_argument("--svg", default=None, metavar="PATH", help="write keyboard grand-staff SVG to PATH (or '-' for stdout)")
     ap.add_argument("--json", action="store_true", dest="as_json", help="emit JSON output")
     return ap
 
 
-def run_from_args(args: argparse.Namespace) -> int:
+def run_from_args(args: argparse.Namespace, allow_files: bool = True) -> int:
     if args.top <= 0 or args.top > 100:
         print("error: --top must be between 1 and 100", file=sys.stderr)
         return 2
 
     target_root: Optional[int] = None
-    if getattr(args, "target", None):
+    target_name: Optional[str] = getattr(args, "target", None)
+    if target_name:
         try:
-            target_root = parse_pitch_class(args.target)
+            target_root = parse_pitch_class(target_name)
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
 
-    prefer_sharps = False
+    prefer_sharps: Optional[bool] = None
     if args.root and args.quality:
         try:
             r = parse_pitch_class(args.root)
@@ -446,14 +522,19 @@ def run_from_args(args: argparse.Namespace) -> int:
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
-        prefer_sharps = "#" in args.root or "x" in args.root.lower()
-        label = args.label or f"{args.root.lower()}{args.quality}"
+        root_low = args.root.strip().lower()
+        if "#" in root_low or "x" in root_low:
+            prefer_sharps = True
+        elif len(root_low) > 1 and "b" in root_low[1:]:
+            prefer_sharps = False
+        label = args.label or f"{root_low}{args.quality}"
         analysis = analyze_tritone_subs(
             pcs,
             orig_label=label,
             orig_root=r,
             all_qualities=getattr(args, "all_qualities", False),
             target_root=target_root,
+            target_name=target_name,
             prefer_sharps=prefer_sharps,
             top_n=args.top,
         )
@@ -468,18 +549,34 @@ def run_from_args(args: argparse.Namespace) -> int:
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
-        pref = detect_enharmonic_preference(toks)
-        prefer_sharps = bool(pref) if pref is not None else False
+        prefer_sharps = detect_enharmonic_preference(toks)
         pcs = set(pcs_list)
-        label = args.label or " ".join(name_pitch(p, prefer_sharps=prefer_sharps) for p in sorted(pcs))
+        label = args.label or " ".join(
+            name_pitch(p, prefer_sharps=bool(prefer_sharps)) for p in sorted(pcs)
+        )
         analysis = analyze_tritone_subs(
             pcs,
             orig_label=label,
             all_qualities=getattr(args, "all_qualities", False),
             target_root=target_root,
+            target_name=target_name,
             prefer_sharps=prefer_sharps,
             top_n=args.top,
         )
+
+    svg_dest = getattr(args, "svg", None)
+    if svg_dest:
+        from notation import emit_svg_output, render_subs_svg
+        try:
+            svg_str = render_subs_svg(analysis, standalone=True, max_candidates=min(args.top, 7))
+            out_svg = emit_svg_output(svg_str, svg_dest, allow_files=allow_files)
+        except Exception as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        if out_svg is not None:
+            print(out_svg, end="")
+            return 0
+        print(f"Wrote SVG notation to {svg_dest}")
 
     if getattr(args, "as_json", False):
         serializable = {
@@ -498,7 +595,7 @@ def run_from_args(args: argparse.Namespace) -> int:
                 analysis["candidates"],
                 args.top,
                 ii_v_pair=analysis["ii_v_pair"],
-                prefer_sharps=prefer_sharps,
+                prefer_sharps=bool(prefer_sharps),
                 orig_spelling=analysis["original"]["spelling"],
             )
         )

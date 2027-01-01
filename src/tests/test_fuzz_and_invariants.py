@@ -16,12 +16,14 @@ from fastapi.testclient import TestClient
 from core import (
     QUALITIES,
     SCALES,
+    analyze_negative_harmony,
     apply_plr,
     classify_plr_transformation,
     detect_key,
     generate_voicing,
     identify_chord,
     key_signature_delta,
+    name_pitch,
     negative_transform,
     negative_transform_midi,
     optimize_voice_leading,
@@ -29,12 +31,13 @@ from core import (
     parse_key_string,
     suggest_modulation,
 )
-from generator import generate_song
+from generator import build_generated_song, generate_song
 from main import app
 from melody_parser import parse_lilypond, parse_musicxml, parse_text
+from notation import render_generate_svg, render_negative_svg, render_subs_svg
 from sandwich import execute_command
 from section_grid import build_grid_data
-from tritone_subs import generate_candidates, rank_candidates
+from tritone_subs import analyze_tritone_subs, generate_candidates, rank_candidates
 
 FUZZ_ITERS = int(os.environ.get("SANDWICH_FUZZ_ITERS", "120"))
 
@@ -223,6 +226,49 @@ class TestMusicTheoryInvariants(unittest.TestCase):
                 for ch in sec["vamp"]:
                     self.assertGreater(len(ch), 0)
                     self.assertTrue(all(0 <= p < 12 for p in ch))
+
+    def test_notation_svg_well_formed_fuzz(self):
+        import xml.etree.ElementTree as ET
+        rng = random.Random(2026)
+        for i in range(min(40, FUZZ_ITERS)):
+            # Random subs SVG
+            r = rng.randint(0, 11)
+            q = rng.choice(["7", "maj7", "m7", "m7b5", "dim7", "7#11", "7b9", "maj", "min"])
+            pcs = {(r + iv) % 12 for iv in QUALITIES[q]}
+            subs = analyze_tritone_subs(pcs, orig_root=r, top_n=5)
+            ET.fromstring(render_subs_svg(subs, standalone=(i % 2 == 0)))
+
+            # Random negative SVG (chord & melody, with & without octaves)
+            key_r = rng.randint(0, 11)
+            key_mode = rng.choice(["major", "minor"])
+            key_info = parse_key_string(f"{name_pitch(key_r)} {key_mode}")
+            n_notes = rng.randint(2, 8)
+            use_oct = (i % 3 != 0)
+            note_tokens = [
+                f"{name_pitch(rng.randint(0, 11), prefer_sharps=rng.choice([False, True]))}{rng.randint(2, 6) if use_oct else ''}"
+                for _ in range(n_notes)
+            ]
+            neg = analyze_negative_harmony(parse_text(" ".join(note_tokens)), key_info)
+            ET.fromstring(render_negative_svg(neg, standalone=(i % 2 == 1)))
+
+            # Random generated song SVG + strict no-doubling / RH span / 1-2 chord invariants
+            if i < 20:
+                vamp = [{(rng.randint(0, 11) + iv) % 12 for iv in QUALITIES[rng.choice(["maj", "min", "maj7", "m7", "7", "m7b5", "9"])]} for _ in range(rng.randint(2, 6))]
+                style = rng.choice(["smooth", "closed", "drop2", "drop3"])
+                built = build_generated_song(vamp, "ABC", voicing_style=style, seed=i)
+                for sec in built["sections"]:
+                    for b in sec["bars"]:
+                        self.assertIn(len(b["chords"]), (1, 2))
+                        for ch in b["chords"]:
+                            lh, rh = ch["lh_voicing"], ch["rh_voicing"]
+                            uniq = set(ch["pcs"]) | {ch["bass"]}
+                            if len(uniq) >= 4:
+                                self.assertEqual(len(lh + rh), len({m % 12 for m in lh + rh}))
+                            elif len(uniq) == 3:
+                                self.assertEqual(len(lh + rh), 4)
+                            if len(rh) >= 2:
+                                self.assertLessEqual(rh[-1] - rh[0], 14)
+                ET.fromstring(render_generate_svg(built["sections"], form="ABC", standalone=(i % 2 == 0)))
 
     def test_adversarial_parser_cli_and_api_fuzzing(self):
         """Throw arbitrary random/malformed/unicode/huge strings at parsers, CLI, and FastAPI."""

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import re
 import tempfile
@@ -8,6 +9,7 @@ import zipfile
 from fastapi.testclient import TestClient
 
 from core import (
+    PARSE_MAP,
     apply_plr,
     classify_plr_transformation,
     detect_key,
@@ -27,14 +29,19 @@ from core import (
     parse_key_string,
     parse_pitch_class,
     rank_all_modulations,
+    spell_chord,
+    spell_midi_pitch,
+    spelled_to_midi,
     suggest_modulation,
 )
 from generator import (
     RULES,
+    build_generated_song,
     generate_song,
     rule_harmonic_extensions,
     rule_modal_mixture,
     rule_relative_key,
+    rule_sus_substitution,
     rule_tritone_subs,
 )
 from main import (
@@ -70,6 +77,13 @@ class TestCore(unittest.TestCase):
         # Never emit '???' even on extreme double-flat roots
         spelled = get_spelled_pitch("dbb", 6, 9)
         self.assertNotIn("?", spelled)
+
+        # Ensure spelled_to_midi <-> spell_midi_pitch is an exact inverse for every pitch in PARSE_MAP
+        for name in PARSE_MAP:
+            norm_name = name.replace("##", "x")
+            for octv in (-1, 0, 3, 4, 5, 8):
+                m = spelled_to_midi(name, octv)
+                self.assertEqual(spell_midi_pitch(m, norm_name), f"{norm_name}{octv}")
 
     def test_format_duration(self):
         self.assertEqual(format_duration(60), "1:00")
@@ -110,6 +124,28 @@ class TestCore(unittest.TestCase):
         self.assertEqual(code5, 0)
         self.assertIn("Original: c#4 e#4 g#4 (c#)", stdout5)
         self.assertIn("f#5 d5 b4 (bm)", stdout5)
+
+        # Cb / B# / Cbb / Bx octave boundary accuracy (regression #1)
+        self.assertEqual(spelled_to_midi("cb", 4), 59)
+        self.assertEqual(spelled_to_midi("b#", 3), 60)
+        self.assertEqual(spelled_to_midi("cbb", 4), 58)
+        self.assertEqual(spelled_to_midi("bx", 3), 61)
+        self.assertEqual(spelled_to_midi("b##", 3), 61)
+
+        code6, stdout6, _ = execute_command('negative "cb4 eb4 gb4" --key "Cb major" --json')
+        self.assertEqual(code6, 0)
+        neg_cb = json.loads(stdout6)
+        self.assertEqual(neg_cb["original"]["midis"], [59, 63, 66])
+        # Strictly monotonically descending reflection of ascending triad
+        self.assertEqual(neg_cb["negative"]["midis"], [66, 62, 59])
+        self.assertEqual(neg_cb["negative"]["tokens"], ["f#4", "d4", "b3"])
+
+        code7, stdout7, _ = execute_command('negative "b#3 d#4 f#4" --key "C major" --json')
+        self.assertEqual(code7, 0)
+        neg_bs = json.loads(stdout7)
+        self.assertEqual(neg_bs["original"]["midis"], [60, 63, 66])
+        self.assertEqual(neg_bs["negative"]["midis"], [67, 64, 61])
+        self.assertEqual(neg_bs["negative"]["tokens"], ["g4", "e4", "c#4"])
 
     def test_generate_voicing_root_stacked_tertian_and_drops(self):
         pcs = {0, 4, 7}
@@ -176,9 +212,17 @@ class TestCore(unittest.TestCase):
         fsm9b5 = identify_chord({6, 9, 0, 4, 8}, prefer_sharps=True)
         self.assertEqual(fsm9b5["symbol"], "f#m9b5")
 
-        # Double-sharp '##' notation parses cleanly
+        # Double-sharp '##' notation parses cleanly; explicit spell_chord preserves d#7's fx,
+        # while identify_chord avoids double-accidental chord roots when a clean enharmonic exists
         self.assertEqual(parse_pitch_class("f##"), 7)
-        self.assertEqual(identify_chord({3, 7, 10, 1}, prefer_sharps=True)["spelling"], "d# fx a# c#")
+        self.assertEqual(spell_chord("d#", "7"), "d# fx a# c#")
+        self.assertEqual(identify_chord({3, 7, 10, 1}, prefer_sharps=True)["symbol"], "eb7")
+        self.assertEqual(identify_chord({3, 7, 10, 1}, prefer_sharps=True)["spelling"], "eb g bb db")
+        self.assertEqual(identify_chord({10, 2, 5, 9}, prefer_sharps=True)["symbol"], "bbmaj7")
+        self.assertEqual(identify_chord({6, 9, 1, 4}, prefer_sharps=False)["symbol"], "f#m7")
+        self.assertEqual(identify_chord({6, 9, 0, 4}, prefer_sharps=False)["symbol"], "f#m7b5")
+        self.assertEqual(identify_chord({1, 4, 7, 11}, prefer_sharps=False)["symbol"], "c#m7b5")
+        self.assertEqual(identify_chord({8, 11, 2, 6}, prefer_sharps=False)["symbol"], "g#m7b5")
 
         # Voicing spelling follows chord tertian spelling (no gb4 in gmaj13, cb5 in db9!)
         self.assertEqual(name_voicing([64, 67, 71, 74, 78], prefer_sharps=False, spelling="g b d f# a e"), "e4 g4 b4 d5 f#5")
@@ -312,6 +356,12 @@ class TestCore(unittest.TestCase):
         self.assertEqual(top_min["root"], 9)
         self.assertIn("minor", top_min["scale"])
 
+        # 3-note augmented triad c e g# picks c whole_tone (regression #5),
+        # while 3-note cadence g b c still resolves to c major
+        self.assertEqual(detect_key([0, 4, 8], prefer_sharps_hint=True)[0]["name"], "c whole_tone")
+        self.assertEqual(detect_key([4, 8, 0])[0]["name"], "e whole_tone")
+        self.assertEqual(detect_key([7, 11, 0])[0]["name"], "c major")
+
     def test_harmonize_viterbi_arpeggio_and_chromatic(self):
         # Diatonic scale (voicings dropped from harmonize)
         notes = parse_text("c4 d4 e4 f4 g4 a4 b4 c5")
@@ -359,6 +409,27 @@ class TestCore(unittest.TestCase):
         # Secondary dominants with sevenths use V7/V (never V7/V7)
         chrom_7 = harmonize(parse_text("c4 e4 f#4 g4"), include_sevenths=True, key="C major")
         self.assertEqual(chrom_7[2]["roman"], "V7/V")
+        self.assertEqual(chrom_7[0]["roman"], "I")
+        self.assertEqual(chrom_7[3]["roman"], "V")
+
+        # Selective sevenths on minor melody with raised ^7 uses clean tonic i (never ammaj7/imaj7!)
+        # while using V7 on dominant beats (regression #6)
+        minor_7 = harmonize(minor_notes, include_sevenths=True)
+        self.assertEqual(minor_7[0]["chord"], "am")
+        self.assertEqual(minor_7[0]["roman"], "i")
+        self.assertEqual(minor_7[-2]["chord"], "e7")
+        self.assertEqual(minor_7[-2]["roman"], "V7")
+        self.assertEqual(minor_7[-1]["chord"], "am")
+        self.assertEqual(minor_7[-1]["roman"], "i")
+        self.assertTrue(all(h["chord"] != "ammaj7" for h in minor_7))
+
+        # Selective sevenths on C major scale uses a mix of triads and musical 7ths (ii7 -> V7 -> I)
+        cmaj_7 = harmonize(parse_text("c4q d4e e4e f4q g4q a4q b4q c5h"), include_sevenths=True)
+        self.assertEqual(cmaj_7[0]["roman"], "I")
+        self.assertEqual(cmaj_7[-1]["roman"], "I")
+        self.assertEqual(cmaj_7[-2]["roman"], "V7")
+        self.assertTrue(any(h["roman"] in ("I", "IV", "V", "vi") for h in cmaj_7))
+        self.assertTrue(any("7" in h["roman"] for h in cmaj_7))
 
     def test_generator_theory_fixes(self):
         c_vamp = [{0, 4, 7}, {5, 9, 0}, {7, 11, 2}, {0, 4, 7}]  # C - F - G - C
@@ -398,12 +469,90 @@ class TestCore(unittest.TestCase):
         song2 = generate_song(vamp4, "ABCDEF", seed=7)
         self.assertEqual(song1, song2)
 
+        # Regression #3: clean enharmonic roots, sus4 fix, & jazz/Kapustin section invariants
+        sus_out = rule_sus_substitution([{8, 0, 3, 7}])
+        self.assertEqual(identify_chord(sus_out[0])["symbol"], "abmaj7sus4")
+
+        client = TestClient(app)
+        for vamp_str, seed in [
+            ("d f a c | g b d f | c e g b | a c# e g", 1),
+            ("ab c eb g | ab c d f | ab c eb g | ab c db f", 7),
+            ("c e g b | a c e g | d f a c | g b d f", 13),
+        ]:
+            resp = client.post("/api/generate", json={"vamp": vamp_str, "form": "ABC", "voicing": "smooth", "seed": seed})
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertEqual(data["seed"], seed)
+            for sec in data["sections"]:
+                for bar in sec["bars"]:
+                    self.assertIn(len(bar["chords"]), (1, 2))
+                    for ch in bar["chords"]:
+                        self.assertNotIn("(maj7)", ch["symbol"])
+                        self.assertNotIn("a#maj7", ch["symbol"])
+                        self.assertNotIn("gbm7", ch["symbol"])
+                        self.assertNotIn("x", ch["spelling"])
+                        self.assertNotIn("bbb", ch["spelling"])
+                        self.assertNotIn("dbb", ch["spelling"])
+
+        # Musicality invariants across 50 seeds on the default ABACA vamp:
+        # - zero 2-chord ping-pong collapses (>= 3 unique chords per section)
+        # - Pedal Point NEVER appears in Section B; when in C, strictly off-tonic (V, IV, or bII)
+        # - B and C never duplicate each other's progression
+        # - Final bars split into 2-chord turnarounds frequently; earlier bars split sparingly
+        vamp_ab = [{8, 0, 3, 7}, {2, 5, 8, 0}, {8, 0, 3, 7}, {1, 5, 8, 0}]
+        final_splits = 0
+        earlier_splits = 0
+        c_pedal_count = 0
+        for seed in range(1, 51):
+            built = build_generated_song(vamp_ab, "ABACA", prefer_sharps=False, voicing_style="smooth", seed=seed)
+            sec_b = built["sections"][1]
+            sec_c = built["sections"][3]
+            self.assertIsNone(sec_b["pedal"], f"Pedal Point must never appear in Section B (seed={seed})")
+            self.assertNotEqual(
+                [b["symbol"] for b in sec_b["bars"]],
+                [b["symbol"] for b in sec_c["bars"]],
+                f"Section B and C duplicated on seed={seed}",
+            )
+            if sec_c["pedal"] is not None:
+                c_pedal_count += 1
+                self.assertIn(sec_c["pedal_degree"], ("V", "IV", "bII"))
+                self.assertNotEqual(sec_c["pedal"], "ab")
+            for sec in (sec_b, sec_c):
+                uniq_syms = {ch["symbol"] for b in sec["bars"] for ch in b["chords"]}
+                self.assertGreaterEqual(len(uniq_syms), 3, f"2-chord ping-pong collapse on seed={seed} Sec {sec['section']}: {uniq_syms}")
+                if len(sec["bars"][-1]["chords"]) == 2:
+                    final_splits += 1
+                for b in sec["bars"][:-1]:
+                    if len(b["chords"]) == 2:
+                        earlier_splits += 1
+        self.assertGreater(final_splits, 45, "Final turnaround bar should frequently split into 2 chords")
+        self.assertGreater(earlier_splits, 5, "Earlier bars should occasionally split into 2 chords")
+        self.assertLessEqual(c_pedal_count, 20, "C-section Pedal Point should remain rare")
+
+        # Omitted seed returns a replayable integer seed that reproduces identically
+        auto_res = client.post(
+            "/api/generate",
+            json={"vamp": "ab c eb g | ab c d f | ab c eb g | ab c db f", "form": "ABC", "voicing": "smooth"},
+        ).json()
+        self.assertIsInstance(auto_res["seed"], int)
+        replay = client.post(
+            "/api/generate",
+            json={"vamp": "ab c eb g | ab c d f | ab c eb g | ab c db f", "form": "ABC", "voicing": "smooth", "seed": auto_res["seed"]},
+        ).json()
+        self.assertEqual(auto_res, replay)
+
     def test_melody_parser_formats_lilypond_mxl_and_barlines(self):
-        # Text with barlines, double dots, rests, flat eighth notes
+        # Text with barlines, double dots, rests (including bare dotted rests r., r..), flat eighth notes
         notes = load_melody("c4q.. | ebe rq | d4e e4e f4h")
         self.assertEqual(len(notes), 5)
         self.assertAlmostEqual(notes[0]["duration"], 1.75)
         self.assertEqual(notes[1]["pc"], 3)
+
+        # Regression #4: dotted bare rests r., r.., r...
+        dotted_rest = parse_text("c4q r. d4q r.. e4q")
+        self.assertEqual(len(dotted_rest), 3)
+        self.assertAlmostEqual(dotted_rest[1]["start"], 2.5)
+        self.assertAlmostEqual(dotted_rest[2]["start"], 5.25)
 
         # LilyPond: \key d \major and \time 3/4 MUST NOT inject phantom 'd'; <a cis e>2 is simultaneous; ties/slurs preserved
         ly_text = r"\relative c' { \key d \major \time 3/4 d4( e) fis~ fis8 r8 <a cis e>2 d2. }"
@@ -546,7 +695,7 @@ class TestCore(unittest.TestCase):
         self.assertIn("Tritone substitution", asyncio.run(run_command_form(command='subs "c e g bb"')))
         self.assertEqual(asyncio.run(run_command_api(CommandRequest(command='key "c d e f g a b"'))).status_code, 200)
 
-        # Button-first web UI, embedded OpenDyslexic fonts, light/dark toggle, no CLI howto modal
+        # Button-first web UI, embedded OpenDyslexic fonts, light/dark toggle, notation & download svg
         idx_resp = client.get("/")
         self.assertEqual(idx_resp.status_code, 200)
         self.assertIn("what would you like to do?", idx_resp.text)
@@ -555,8 +704,29 @@ class TestCore(unittest.TestCase):
         self.assertIn("back", idx_resp.text)
         self.assertIn("surprise me", idx_resp.text)
         self.assertIn("download json", idx_resp.text)
+        self.assertIn("download svg", idx_resp.text)
+        self.assertIn("keyboard notation", idx_resp.text)
+        self.assertIn("include 7th chords", idx_resp.text)
         self.assertNotIn("howto-modal", idx_resp.text)
         self.assertNotIn("docs/howto.md", idx_resp.text)
+
+        # API include_svg opt-in works cleanly without cluttering default JSON responses
+        gen_no_svg = client.post("/api/generate", json={"vamp": "ab c eb g | ab c d f", "form": "AB", "seed": 7}).json()
+        self.assertNotIn("svg", gen_no_svg)
+        gen_svg = client.post(
+            "/api/generate",
+            json={"vamp": "ab c eb g | ab c d f", "form": "AB", "voicing": "smooth", "seed": 7, "include_svg": True},
+        ).json()
+        self.assertIn("svg", gen_svg)
+        self.assertTrue(gen_svg["svg"].lstrip().startswith("<svg"))
+
+        subs_svg = client.post("/api/subs", json={"pitches": "g b d f", "target": "c", "include_svg": True}).json()
+        self.assertIn("svg", subs_svg)
+        self.assertIn("notehead-filled", subs_svg["svg"])
+
+        neg_svg = client.post("/api/negative", json={"input": "c4 e4 g4 b4", "key": "C major", "include_svg": True}).json()
+        self.assertIn("svg", neg_svg)
+        self.assertIn("original (Cmaj7)", neg_svg["svg"])
 
         font_reg = client.get("/fonts/OpenDyslexic-Regular.woff")
         self.assertEqual(font_reg.status_code, 200)
@@ -598,6 +768,7 @@ class TestCore(unittest.TestCase):
             os.path.join(repo_root, "sandwich.py"),
             os.path.join(repo_root, "src", "core.py"),
             os.path.join(repo_root, "src", "main.py"),
+            os.path.join(repo_root, "src", "notation.py"),
             os.path.join(repo_root, "src", "web_ui.py"),
             os.path.join(repo_root, "src", "sandwich.py"),
         ]
@@ -643,6 +814,21 @@ class TestCore(unittest.TestCase):
             self.assertNotIn("**", stdout, f"Found '**' in CLI output for: {cmd}")
             self.assertNotIn("`", stdout, f"Found backtick in CLI output for: {cmd}")
             self.assertNotIn("silent", stdout.lower(), f"Found 'silent' in CLI output for: {cmd}")
+
+    def test_no_forbidden_instrument_word_anywhere(self):
+        """Enforce 'keyboard' terminology everywhere (zero occurrences of the forbidden p-word)."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        forbidden_word = "pi" + "ano"
+        targets = [os.path.join(repo_root, "sandwich.py")]
+        for folder in ("src", "docs"):
+            for dirpath, _, filenames in os.walk(os.path.join(repo_root, folder)):
+                for fn in filenames:
+                    if fn.endswith((".py", ".md", ".toml", ".txt")):
+                        targets.append(os.path.join(dirpath, fn))
+        for fpath in targets:
+            with open(fpath, "r", encoding="utf-8") as f:
+                content = f.read().lower()
+            self.assertNotIn(forbidden_word, content, f"Found forbidden term in {fpath}")
 
 
 if __name__ == "__main__":
